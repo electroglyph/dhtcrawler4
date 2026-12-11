@@ -24,11 +24,11 @@ const CHANGES_SQL: &str = concat!(
 WITH page AS (
     (SELECT t.id, t.change_seq, octet_length(t.name)::bigint + octet_length(t.files::text) AS bytes
        FROM torrents t
-      WHERE t.change_seq > $1 AND t.change_seq <= $2)
+      WHERE t.change_seq > $1 AND t.change_seq <= $2 AND (NOT $5 OR t.deleted_at IS NULL))
     UNION ALL
     (SELECT p.torrent_id AS id, p.purged_seq AS change_seq, 0 AS bytes
        FROM purged_torrents p
-      WHERE p.purged_seq > $1 AND p.purged_seq <= $2)
+      WHERE NOT $5 AND p.purged_seq > $1 AND p.purged_seq <= $2)
     ORDER BY change_seq
     LIMIT $3
 ), sized AS (
@@ -121,16 +121,50 @@ impl Store {
         limit: i64,
         max_bytes: i64,
     ) -> Result<Vec<IndexRow>> {
+        self.feed_page(after, upto, limit, max_bytes, false).await
+    }
+
+    /// Scan surviving catalog rows when creating a new index generation.
+    pub async fn catalog_page(&self, after: i64, upto: i64, limit: i64) -> Result<Vec<IndexRow>> {
+        self.feed_page(after, upto, limit, FEED_PAGE_MAX_BYTES, true)
+            .await
+    }
+
+    async fn feed_page(
+        &self,
+        after: i64,
+        upto: i64,
+        limit: i64,
+        max_bytes: i64,
+        catalog: bool,
+    ) -> Result<Vec<IndexRow>> {
         if limit <= 0 || upto <= after {
             return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        if !catalog {
+            let floor = sqlx::query_scalar::<_, i64>("SELECT replay_floor FROM storage_state")
+                .fetch_one(&mut *tx)
+                .await?;
+            if after < floor {
+                return Err(crate::StoreError::StaleIndex {
+                    checkpoint: after,
+                    floor,
+                });
+            }
         }
         let rows = sqlx::query(CHANGES_SQL)
             .bind(after)
             .bind(upto)
             .bind(limit.min(MAX_FEED_PAGE))
             .bind(max_bytes.max(1))
-            .fetch_all(&self.pool)
+            .bind(catalog)
+            .fetch_all(&mut *tx)
             .await?;
+        tx.commit().await?;
         rows.iter().map(IndexRow::from_row).collect()
     }
 }

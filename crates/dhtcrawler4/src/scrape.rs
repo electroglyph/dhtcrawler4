@@ -1,24 +1,4 @@
-//! BEP 33 scrape worker (bep33.md §4): re-polls stored torrents for their
-//! current seeder estimate and tombstones dead swarms.
-//!
-//! Each worker loops: claim due rows, scrape each key with
-//! [`Dht::scrape_v4_first`], classify the report, and write back the outcome.
-//!
-//! * **live** (an aware estimate above the threshold): store the estimate,
-//!   reset failures. A live verdict from one family is safe: the union is a
-//!   lower bound, and one live proof suffices.
-//! * **dead** (aware, estimate at or below the threshold): bump failures;
-//!   tombstone once they reach the maximum. A dead verdict is only valid
-//!   when **both** families were attempted in this round: a v4-only zero
-//!   plus a skipped v6 must classify as unknown, never dead.
-//! * **unknown** (no aware responses, a saturated union, or a single-family
-//!   zero): keep the old estimate and failures, refresh the stamp so the
-//!   row is not re-polled in a tight loop. Unknown never kills.
-//!
-//! The tombstone is conditional on the row being unchanged since the claim,
-//! so a concurrent fetch wins the race. A periodic sweep purges old scrape
-//! tombstones, gave-up queue rows (which count against the admission cap
-//! without ever becoming claimable again), and trims removal memory.
+//! Periodic BEP 33 measurements and storage cleanup.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +23,6 @@ pub const SCRAPE_REMOVED_KEYS_CAP: i64 = dc4_store::MAX_REMOVED_KEYS;
 pub const MAX_PURGE_BATCH: i64 = 10_000;
 
 const METRIC_SCRAPES: &str = "dc4_scrape_total";
-const METRIC_TOMBSTONES: &str = "dc4_scrape_tombstones_total";
 const METRIC_PURGED: &str = "dc4_purge_tombstoned_total";
 const METRIC_PURGED_GAVE_UP: &str = "dc4_purge_gave_up_total";
 const METRIC_DUE_DEPTH: &str = "dc4_scrape_due_depth";
@@ -142,6 +121,61 @@ pub fn classify(report: &ScrapeReport, threshold: u64, v6_available: bool) -> Sc
     ScrapeVerdict::Unknown
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetentionVerdict {
+    Positive(i32),
+    Peer,
+    Zero,
+    Unknown,
+}
+
+impl RetentionVerdict {
+    pub(crate) fn fields(self) -> (bool, i64, Option<i32>) {
+        match self {
+            Self::Positive(estimate) => (false, 7 * 86400, Some(estimate)),
+            Self::Peer => (false, 86400, None),
+            Self::Unknown => (false, 0, None),
+            Self::Zero => (true, 0, Some(0)),
+        }
+    }
+}
+
+fn strict_verdict(
+    report: &ScrapeReport,
+    require_v4: bool,
+    require_v6: bool,
+    timed_out: bool,
+) -> RetentionVerdict {
+    if report.seed_filters.iter().flatten().any(|&byte| byte != 0) {
+        let estimate = report.seeders_est().and_then(|n| i32::try_from(n).ok());
+        return estimate.map_or(RetentionVerdict::Peer, |n| {
+            RetentionVerdict::Positive(n.max(1))
+        });
+    }
+    if !report.peers.is_empty() {
+        return RetentionVerdict::Peer;
+    }
+    let v4 = report
+        .empty_prefixes
+        .iter()
+        .filter(|ip| ip.is_ipv4())
+        .count();
+    let v6 = report
+        .empty_prefixes
+        .iter()
+        .filter(|ip| ip.is_ipv6())
+        .count();
+    if !timed_out
+        && (!require_v4 || v4 >= 3)
+        && (!require_v6 || v6 >= 3)
+        && (require_v4 || require_v6)
+    {
+        RetentionVerdict::Zero
+    } else {
+        RetentionVerdict::Unknown
+    }
+}
+
 /// One gave-up purge: removes queue rows that gave up more than `older_than`
 /// ago and returns the rows removed. Split out for tests (a [`Scraper`]
 /// needs a DHT node, which unit tests do not start); [`Scraper::sweep`]
@@ -157,31 +191,107 @@ pub struct Scraper<S> {
     store: S,
     dht: Dht,
     tuning: ScrapeTuning,
+    require_v4: bool,
+    require_v6: bool,
 }
 
 impl<S: CrawlStore> Scraper<S> {
     /// A worker around `store` and the DHT node.
     pub fn new(store: S, dht: Dht, tuning: ScrapeTuning) -> Self {
-        Self { store, dht, tuning }
+        let require_v6 = dht.has_v6();
+        Self {
+            store,
+            dht,
+            tuning,
+            require_v4: true,
+            require_v6,
+        }
+    }
+
+    pub(crate) fn required_families(mut self, v4: bool, v6: bool) -> Self {
+        self.require_v4 = v4;
+        self.require_v6 = v6;
+        self
+    }
+
+    pub(crate) async fn probe(&self, keys: &[dc4_core::DhtKey]) -> RetentionVerdict {
+        self.probe_with_timeout(keys, self.tuning.lookup_timeout, false)
+            .await
+    }
+
+    pub(crate) async fn probe_with_timeout(
+        &self,
+        keys: &[dc4_core::DhtKey],
+        timeout: Duration,
+        final_check: bool,
+    ) -> RetentionVerdict {
+        let mut reports: FuturesUnordered<_> = keys
+            .iter()
+            .map(|key| async move {
+                let start = tokio::time::Instant::now();
+                let report = if final_check {
+                    self.dht.confirm_scrape(*key, timeout).await
+                } else {
+                    self.dht.scrape(*key, timeout).await
+                };
+                strict_verdict(
+                    &report,
+                    self.require_v4,
+                    self.require_v6,
+                    start.elapsed() >= timeout,
+                )
+            })
+            .collect();
+        let mut verdict = RetentionVerdict::Zero;
+        while let Some(result) = reports.next().await {
+            match result {
+                RetentionVerdict::Positive(_) => return result,
+                RetentionVerdict::Peer => verdict = RetentionVerdict::Peer,
+                RetentionVerdict::Unknown if verdict == RetentionVerdict::Zero => {
+                    verdict = RetentionVerdict::Unknown
+                }
+                _ => {}
+            }
+        }
+        verdict
+    }
+
+    pub(crate) async fn maintenance(
+        &self,
+        stop: CancellationToken,
+        paused: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut interval = tokio::time::interval(self.tuning.sweep_interval);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = interval.tick() => {
+                    if !paused.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.sweep().await;
+                    }
+                }
+            }
+        }
     }
 
     /// Runs until `stop` is cancelled. Store errors are logged, never fatal:
     /// the next round retries.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) {
+        if let Some(store) = self.store.retention_store() {
+            self.run_retention(store, stop).await;
+            return;
+        }
         let mut idle = SCRAPE_IDLE_MIN;
-        let mut last_sweep = tokio::time::Instant::now();
         loop {
             if stop.is_cancelled() {
                 return;
             }
-            if last_sweep.elapsed() >= self.tuning.sweep_interval {
-                self.sweep().await;
-                last_sweep = tokio::time::Instant::now();
-            }
             let items = match self
                 .store
                 .claim_scrape_due(
-                    self.tuning.batch,
+                    self.tuning
+                        .batch
+                        .min(i64::try_from(self.tuning.concurrency).unwrap_or(i64::MAX)),
                     self.tuning.live_interval,
                     self.tuning.unknown_interval,
                 )
@@ -203,6 +313,65 @@ impl<S: CrawlStore> Scraper<S> {
             }
             idle = SCRAPE_IDLE_MIN;
             self.scrape_all(&items, &stop).await;
+        }
+    }
+
+    async fn run_retention(&self, store: &dc4_store::Store, stop: CancellationToken) {
+        let mut idle = SCRAPE_IDLE_MIN;
+        let capacity = self
+            .tuning
+            .batch
+            .min(i64::try_from(self.tuning.concurrency).unwrap_or(i64::MAX));
+        let lease = self.tuning.lookup_timeout.as_secs().saturating_add(30);
+        loop {
+            let claims = tokio::select! {
+                () = stop.cancelled() => return,
+                result = store.claim_retention(capacity, lease) => result,
+            };
+            let claims = match claims {
+                Ok(claims) if !claims.is_empty() => claims,
+                Ok(_) => {
+                    idle = self.sleep(idle, &stop).await;
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "claiming liveness work failed");
+                    idle = self.sleep(idle, &stop).await;
+                    continue;
+                }
+            };
+            idle = SCRAPE_IDLE_MIN;
+            let mut probes: FuturesUnordered<_> = claims
+                .into_iter()
+                .map(|(item, target)| async move { (item, self.probe(&target.keys).await) })
+                .collect();
+            loop {
+                let result = tokio::select! {
+                    () = stop.cancelled() => return,
+                    next = probes.next() => next,
+                };
+                let Some((item, verdict)) = result else { break };
+                let (zero, hold, estimate) = verdict.fields();
+                let outcome = match verdict {
+                    RetentionVerdict::Zero => "zero",
+                    RetentionVerdict::Unknown => "unknown",
+                    RetentionVerdict::Peer => "peer",
+                    RetentionVerdict::Positive(_) => "positive",
+                };
+                metrics::counter!(METRIC_SCRAPES, "outcome" => outcome).increment(1);
+                let next_probe = match verdict {
+                    RetentionVerdict::Zero => Duration::from_secs(12 * 3600),
+                    RetentionVerdict::Unknown => self.tuning.unknown_interval,
+                    RetentionVerdict::Peer => Duration::from_secs(24 * 3600),
+                    RetentionVerdict::Positive(_) => self.tuning.live_interval,
+                };
+                if let Err(error) = store
+                    .record_retention(&item, zero, hold, estimate, next_probe)
+                    .await
+                {
+                    tracing::warn!(%error, "recording liveness failed");
+                }
+            }
         }
     }
 
@@ -266,23 +435,8 @@ impl<S: CrawlStore> Scraper<S> {
                 ScrapeVerdict::Dead { est } => {
                     dead = dead.saturating_add(1);
                     let failures = item.scrape_failures.saturating_add(1);
-                    if failures >= self.tuning.max_failures {
-                        metrics::counter!(METRIC_SCRAPES, "outcome" => "dead").increment(1);
-                        match self.store.tombstone_claim(item).await {
-                            Ok(true) => {
-                                metrics::counter!(METRIC_TOMBSTONES).increment(1);
-                            }
-                            Ok(false) => {
-                                // Newer evidence wins. Discard the stale result.
-                            }
-                            Err(e) => {
-                                tracing::error!(error = %e, id = item.id, "tombstone_dead failed");
-                            }
-                        }
-                    } else {
-                        metrics::counter!(METRIC_SCRAPES, "outcome" => "dying").increment(1);
-                        records.push((item.clone(), *est, failures));
-                    }
+                    metrics::counter!(METRIC_SCRAPES, "outcome" => "zero").increment(1);
+                    records.push((item.clone(), *est, failures));
                 }
                 ScrapeVerdict::Unknown => {
                     metrics::counter!(METRIC_SCRAPES, "outcome" => "unknown").increment(1);
@@ -389,6 +543,7 @@ mod tests {
             aware,
             unaware: 0,
             families_attempted,
+            empty_prefixes: Vec::new(),
         }
     }
 
@@ -405,7 +560,37 @@ mod tests {
             aware: 1,
             unaware: 0,
             families_attempted: 2,
+            empty_prefixes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn strict_zero_needs_empty_filters_and_both_required_families() {
+        let mut report = empty_report(1, 2);
+        report.empty_prefixes = ["1.1.1.0", "2.2.2.0", "3.3.3.0"]
+            .into_iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        assert_eq!(
+            strict_verdict(&report, true, true, false),
+            RetentionVerdict::Unknown
+        );
+        assert_eq!(
+            strict_verdict(&report, true, false, true),
+            RetentionVerdict::Unknown
+        );
+        assert_eq!(
+            strict_verdict(&report, true, false, false),
+            RetentionVerdict::Zero
+        );
+        let mut bits = [0; dc4_dht::bloom::BLOOM_LEN];
+        bits[0] = 1;
+        report.seed_filters.push(bits);
+        assert_eq!(report.seeders_est(), Some(0));
+        assert_eq!(
+            strict_verdict(&report, true, false, false),
+            RetentionVerdict::Positive(1)
+        );
     }
 
     #[test]

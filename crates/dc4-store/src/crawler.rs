@@ -180,6 +180,8 @@ UPDATE torrents
                          ELSE seen_count + $12 END,
        last_seen_at = now(),
        deleted_at = NULL,
+       zero_rounds = 0, zero_since = NULL, zero_latest = NULL,
+       retention_positive_at = now(), retention_hold_until = greatest(retention_hold_until, now() + interval '24 hours'),
        -- A duplicate completion (same content columns) is liveness only:
        -- keep change_seq so the indexer is not churned. All expressions
        -- below read the pre-update row, so this compares old vs new content.
@@ -293,15 +295,18 @@ DELETE FROM torrents WHERE id IN (SELECT torrent_id FROM fed) AND deleted_at IS 
 /// Purge-feed entries older than this are pruned by [`Store::purge_tombstoned`].
 /// An indexer resuming from a checkpoint older than that must re-sync from
 /// scratch.
-const PURGED_FEED_RETENTION_SECS: i64 = 90 * 24 * 3600;
-
-/// Deletes purge-feed entries older than [`PURGED_FEED_RETENTION_SECS`].
-const PRUNE_PURGED_SQL: &str = "\
-DELETE FROM purged_torrents WHERE purged_at < now() - make_interval(secs => $1)";
-
+const PRUNE_PURGED_SQL: &str = "
+WITH aged AS (
+  SELECT torrent_id FROM purged_torrents
+  WHERE purged_at < now() - interval '90 days' ORDER BY purged_at,torrent_id LIMIT 1000
+), removed AS (
+  DELETE FROM purged_torrents p USING aged a WHERE p.torrent_id=a.torrent_id RETURNING p.purged_seq
+)
+UPDATE storage_state SET replay_floor=greatest(replay_floor,(SELECT max(purged_seq) FROM removed))
+WHERE EXISTS (SELECT 1 FROM removed)";
 /// Upserts removal memory: a new row starts at one consecutive removal, an
 /// existing one escalates while its sighting counter restarts.
-const NOTE_REMOVAL_SQL: &str = "\
+pub(crate) const NOTE_REMOVAL_SQL: &str = "\
 INSERT INTO removed_keys (key, removed_at, removals, sightings)
 VALUES ($1, now(), 1, 0)
 ON CONFLICT (key) DO UPDATE
@@ -1278,11 +1283,11 @@ impl Store {
         // change-feed lock like every other writer, so the high-water mark
         // can never read a stamp from an uncommitted purge.
         let mut tx = self.pool.begin().await?;
-        lock_change_shared(&mut tx).await?;
-        sqlx::query(PRUNE_PURGED_SQL)
-            .bind(PURGED_FEED_RETENTION_SECS)
+        sqlx::query("SELECT singleton FROM storage_state FOR UPDATE")
             .execute(&mut *tx)
             .await?;
+        lock_change_shared(&mut tx).await?;
+        sqlx::query(PRUNE_PURGED_SQL).execute(&mut *tx).await?;
         let res = sqlx::query(PURGE_TOMBSTONED_SQL)
             .bind(secs(grace))
             .bind(limit.max(0))
@@ -1431,7 +1436,7 @@ impl Store {
         }
         let raw: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes().as_slice()).collect();
         let res = sqlx::query(
-            "UPDATE torrents SET last_seen_at = clock_timestamp(), last_scraped_at = now(), scrape_failures = 0 \
+            "UPDATE torrents SET last_seen_at = clock_timestamp(), last_scraped_at = now(), scrape_failures = 0, zero_rounds = 0, zero_since = NULL, zero_latest = NULL, retention_positive_at = now(), retention_hold_until = greatest(retention_hold_until, now() + interval '24 hours') \
              WHERE deleted_at IS NULL \
                AND (dht_key = ANY($1::bytea[]) OR info_hash_v1 = ANY($1::bytea[]) \
                     OR substring(info_hash_v2 FROM 1 FOR 20) = ANY($1::bytea[]))",

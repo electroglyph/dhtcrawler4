@@ -2979,3 +2979,125 @@ async fn scrape_claim_and_announcement_do_not_refresh_measurement(pool: PgPool) 
     assert!(after.files.is_empty());
     assert!(after.files_truncated);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn storage_purge_requires_current_evidence_and_emits_one_delete(pool: PgPool) {
+    let store = Store::from_pool(pool.clone());
+    let k1 = key(91);
+    let k2 = key(92);
+    let dead = store.complete(&k1, &torrent(k1, "dead")).await.unwrap();
+    let revived = store.complete(&k2, &torrent(k2, "revived")).await.unwrap();
+    sqlx::query("UPDATE storage_state SET evidence_cutoff=now()-interval '7 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE torrents SET first_seen_at=now()-interval '40 days',
+        zero_since=now()-interval '26 hours', zero_latest=now(), zero_rounds=3",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let targets = store.retention_candidates(10).await.unwrap();
+    assert_eq!(
+        targets.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [dead, revived]
+    );
+    let positive = [(k2, chrono::Utc::now())];
+    assert_eq!(store.refresh_observed_seeds(&positive).await.unwrap(), 1);
+    assert_eq!(store.refresh_observed_seeds(&positive).await.unwrap(), 0);
+    let mut connection = pool.acquire().await.unwrap();
+    let sample_time = chrono::Utc::now().timestamp();
+    assert_eq!(
+        store
+            .purge_confirmed(&mut connection, &targets, 10, sample_time)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .purge_confirmed(&mut connection, &targets, 10, sample_time)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .purge_confirmed(&mut connection, &targets, 10, sample_time + 1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT torrent_id FROM purged_torrents")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        dead
+    );
+    assert!(
+        store
+            .get_by_key(&AnyKey::V1OrDht(k2))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mark = store.high_water_mark().await.unwrap().unwrap();
+    assert!(
+        store
+            .changes_since(0, mark, 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == dead && !r.visible)
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn storage_feed_refuses_expired_checkpoint_and_allows_catalog_scan(pool: PgPool) {
+    let store = Store::from_pool(pool.clone());
+    let k = key(93);
+    let id = store.complete(&k, &torrent(k, "present")).await.unwrap();
+    sqlx::query("UPDATE storage_state SET replay_floor=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.changes_since(0, 1, 10).await,
+        Err(StoreError::StaleIndex { floor: 1, .. })
+    ));
+    assert_eq!(store.catalog_page(0, 1, 10).await.unwrap()[0].id, id);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn storage_streak_restarts_after_lost_observation_cutoff(pool: PgPool) {
+    let store = Store::from_pool(pool.clone());
+    let k = key(94);
+    let id = store.complete(&k, &torrent(k, "suspect")).await.unwrap();
+    sqlx::query(
+        "UPDATE torrents SET zero_since=now()-interval '30 hours',
+        zero_latest=now()-interval '13 hours',zero_rounds=3 WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    store.invalidate_retention().await.unwrap();
+    let items = store.claim_retention(1, 90).await.unwrap();
+    assert_eq!(items[0].1.keys, [k]);
+    assert!(store.claim_retention(1, 90).await.unwrap().is_empty());
+    store
+        .record_retention(&items[0].0, true, 0, Some(0), Duration::from_secs(43_200))
+        .await
+        .unwrap();
+    assert!(store.claim_retention(1, 90).await.unwrap().is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT zero_rounds FROM torrents WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+}

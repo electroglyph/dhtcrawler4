@@ -144,9 +144,18 @@ struct Projector {
 
 impl Projector {
     async fn open(index: SearchIndex, generation: u64, heap: usize) -> Result<Self, IndexError> {
+        Self::open_with_merge_gate(index, generation, heap, None).await
+    }
+
+    async fn open_with_merge_gate(
+        index: SearchIndex,
+        generation: u64,
+        heap: usize,
+        paused: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, IndexError> {
         let index = Arc::new(index);
         let for_writer = Arc::clone(&index);
-        let writer = blocking(move || Ok(for_writer.writer(heap)?)).await?;
+        let writer = blocking(move || Ok(for_writer.writer_with_merge_gate(heap, paused)?)).await?;
         let checkpoint = writer.checkpoint();
         Ok(Self {
             index,
@@ -274,6 +283,16 @@ pub async fn run<F: ChangeFeed>(
     ready: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> Result<(), IndexError> {
+    run_with_merge_gate(opts, feed, ready, cancel, None).await
+}
+
+pub(crate) async fn run_with_merge_gate<F: ChangeFeed>(
+    opts: IndexOptions,
+    feed: F,
+    ready: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    paused: Option<Arc<AtomicBool>>,
+) -> Result<(), IndexError> {
     let path = opts.path.clone();
     let (root, generation, index) = blocking(move || {
         let root = IndexRoot::open(&path)?;
@@ -282,7 +301,8 @@ pub async fn run<F: ChangeFeed>(
         Ok((root, generation, index))
     })
     .await?;
-    let mut proj = Projector::open(index, generation, opts.writer_heap_bytes).await?;
+    let mut proj =
+        Projector::open_with_merge_gate(index, generation, opts.writer_heap_bytes, paused).await?;
     tracing::info!(
         generation,
         checkpoint = proj.checkpoint,
@@ -335,6 +355,10 @@ async fn follow<F: ChangeFeed>(
             match drain(proj, feed, mark, opts.batch_size, cancel).await {
                 Ok(_) => {}
                 Err(IndexError::Cancelled) => return Ok(()),
+                Err(error @ IndexError::Store(StoreError::StaleIndex { .. })) => {
+                    ready.store(false, Ordering::Relaxed);
+                    return Err(error);
+                }
                 Err(IndexError::Store(e)) => failure = Some(e),
                 Err(e) => return Err(e),
             }
@@ -407,7 +431,27 @@ pub async fn rebuild<F: ChangeFeed>(
     .await?;
     tracing::info!(previous, generation, "index rebuild started");
     let mut proj = Projector::open(index, generation, opts.writer_heap_bytes).await?;
-    let caught_up = catch_up(&opts, &feed, &cancel, &mut proj).await;
+    let caught_up = async {
+        let mark = fresh_mark(&feed, opts.poll_interval, &cancel).await?;
+        while proj.checkpoint < mark {
+            if cancel.is_cancelled() {
+                return Err(IndexError::Cancelled);
+            }
+            let page = feed
+                .catalog_page(proj.checkpoint, mark, opts.batch_size)
+                .await?;
+            let next = page.last().map_or(mark, |row| row.change_seq);
+            if next <= proj.checkpoint || next > mark {
+                return Err(IndexError::FeedOrder {
+                    checkpoint: proj.checkpoint,
+                    got: next,
+                });
+            }
+            proj.apply(page, next).await?;
+        }
+        catch_up(&opts, &feed, &cancel, &mut proj).await
+    }
+    .await;
     let (checkpoint, documents) = (proj.checkpoint, proj.doc_count());
     let (upserts, deletes) = (proj.upserts, proj.deletes);
     let closed = proj.close().await;

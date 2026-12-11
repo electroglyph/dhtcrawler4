@@ -280,14 +280,14 @@ checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
 
 [[package]]
 name = "dc4-bencode"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "dc4-core"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "data-encoding",
  "hex",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "dc4-dht"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "crc32c",
  "dc4-bencode",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "dc4-peer"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "dc4-bencode",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "dc4-search"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "dc4-core",
  "metrics",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "dc4-torrent"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "dc4-bencode",
  "dc4-core",

@@ -212,6 +212,15 @@ async fn roles_have_least_privilege() {
         crawler.purge_tombstoned(Duration::ZERO, 10).await.unwrap(),
         1
     );
+    must_allow(&crawler, "SELECT replay_floor FROM storage_state").await;
+    must_allow(
+        &crawler,
+        "UPDATE storage_state SET episode_rows = episode_rows",
+    )
+    .await;
+    must_allow(&indexer, "SELECT replay_floor FROM storage_state").await;
+    must_deny(&indexer, "UPDATE storage_state SET replay_floor = 0").await;
+    must_deny(&web, "SELECT replay_floor FROM storage_state").await;
     must_deny(&crawler, "TRUNCATE torrents").await;
     must_allow(
         &crawler,

@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p dhtcrawler4 \
  && install -D -m 0755 target/release/dhtcrawler4 /out/bin/dhtcrawler4 \
- && install -d -m 0750 /out/data /out/data/index
+ && install -d -m 0750 /out/data /out/data/index /out/storage-status
 
 FROM ${RUNTIME_IMAGE}
 LABEL org.opencontainers.image.title="dhtcrawler4" \
@@ -26,6 +26,7 @@ LABEL org.opencontainers.image.title="dhtcrawler4" \
       org.opencontainers.image.source="https://github.com/electroglyph/dhtcrawler4"
 COPY --from=build /out/bin/dhtcrawler4 /usr/local/bin/dhtcrawler4
 COPY --from=build --chown=65532:65532 /out/data /var/lib/dhtcrawler4
+COPY --from=build --chown=65532:65532 /out/storage-status /run/dc4-storage
 COPY deploy/config/dhtcrawler4.toml /etc/dhtcrawler4/dhtcrawler4.toml
 USER 65532:65532
 VOLUME ["/var/lib/dhtcrawler4"]

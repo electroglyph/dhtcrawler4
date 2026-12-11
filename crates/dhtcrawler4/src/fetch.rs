@@ -1258,12 +1258,32 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         tx: mpsc::Sender<Vec<PendingItem>>,
         stop: CancellationToken,
     ) {
+        self.run_storage_claimer(
+            tx,
+            stop,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
+    }
+
+    pub(crate) async fn run_storage_claimer(
+        self: Arc<Self>,
+        tx: mpsc::Sender<Vec<PendingItem>>,
+        stop: CancellationToken,
+        paused: Arc<std::sync::atomic::AtomicBool>,
+    ) {
         let base = self.tuning.store_retry_base;
         let mut backoff = base;
         metrics::gauge!(METRIC_CLAIM_CHAN_DEPTH).set(0.0);
         'outer: loop {
             if stop.is_cancelled() {
                 break;
+            }
+            if paused.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                }
             }
             metrics::gauge!(METRIC_CLAIM_CHAN_DEPTH).set(claim_chan_depth(&tx) as f64);
             match claim_bulk(&self.store, CLAIM_BULK, self.tuning.lease).await {
@@ -3473,6 +3493,7 @@ mod tests {
                 aware: 1,
                 unaware: 0,
                 families_attempted: 2,
+                empty_prefixes: Vec::new(),
             }
         }
     }

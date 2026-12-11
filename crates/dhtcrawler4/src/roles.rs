@@ -58,11 +58,40 @@ pub async fn index(cfg: &Config, cancel: CancellationToken) -> anyhow::Result<()
     let metrics = start_metrics(cfg, readiness).await?;
     let result: anyhow::Result<()> = async {
         let store = connect(cfg, DbRole::Indexer).await?;
-        index::run(IndexOptions::from_config(&cfg.index), store, ready, cancel).await?;
+        run_index(
+            IndexOptions::from_config(&cfg.index),
+            cfg.storage.clone(),
+            store,
+            ready,
+            cancel,
+        )
+        .await?;
         Ok(())
     }
     .await;
     metrics.stop().await;
+    result
+}
+
+async fn run_index(
+    options: IndexOptions,
+    storage: crate::config::StorageConfig,
+    store: Store,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: CancellationToken,
+) -> Result<(), index::IndexError> {
+    let cleanup_stop = cancel.child_token();
+    let merges_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleanup = tokio::spawn(crate::storage::clean_retired_index(
+        storage,
+        options.path.clone(),
+        merges_paused.clone(),
+        cleanup_stop.clone(),
+    ));
+    let result =
+        index::run_with_merge_gate(options, store, ready, cancel, Some(merges_paused)).await;
+    cleanup_stop.cancel();
+    let _ = cleanup.await;
     result
 }
 
@@ -156,6 +185,7 @@ async fn run_all(
     }
     let crawl_opts = CrawlOptions::from_config(cfg)?;
     let index_opts = IndexOptions::from_config(&cfg.index);
+    let storage = cfg.storage.clone();
     let web_cfg = web::web_config(cfg)?;
     let crawl_store = connect(cfg, DbRole::Crawler).await?;
     let index_store = connect(cfg, DbRole::Indexer).await?;
@@ -174,7 +204,7 @@ async fn run_all(
     {
         let token = roles.clone();
         tasks.spawn(async move {
-            let result = index::run(index_opts, index_store, index_ready, token).await;
+            let result = run_index(index_opts, storage, index_store, index_ready, token).await;
             ("index", result.map_err(anyhow::Error::from))
         });
     }

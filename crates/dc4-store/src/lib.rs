@@ -44,6 +44,8 @@
 
 mod admin;
 mod crawler;
+mod retention;
+pub use retention::RetentionTarget;
 mod indexer;
 mod types;
 mod web;
@@ -179,6 +181,10 @@ const V2_LEN: usize = 32;
 pub enum StoreError {
     #[error("queue claim expired or reassigned")]
     LostClaim,
+    #[error(
+        "index checkpoint {checkpoint} is behind retained change feed {floor}; rebuild the index"
+    )]
+    StaleIndex { checkpoint: i64, floor: i64 },
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("migration error: {0}")]

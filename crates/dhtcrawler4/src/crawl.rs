@@ -69,6 +69,7 @@ pub struct CrawlOptions {
     pub shutdown_wait: Duration,
     /// Tracker pool knobs; disabled by default (tests start no pool).
     pub tracker: TrackerConfig,
+    pub storage: crate::config::StorageConfig,
 }
 
 impl CrawlOptions {
@@ -100,6 +101,7 @@ impl CrawlOptions {
             min_good_nodes: MIN_GOOD_NODES,
             shutdown_wait: SHUTDOWN_FETCH_WAIT,
             tracker: TrackerConfig::default(),
+            storage: crate::config::StorageConfig::default(),
         }
     }
 
@@ -143,6 +145,7 @@ impl CrawlOptions {
         opts.scrape = ScrapeTuning::from_config(c);
         opts.scrape_workers = c.scrape_workers;
         opts.admission.removal_cooldown_days = c.removal_cooldown_days;
+        opts.storage = cfg.storage.clone();
         opts.tracker = TrackerConfig::from_config(c);
         Ok(opts)
     }
@@ -189,6 +192,9 @@ impl Crawler {
         // Tracker pool: None when disabled means DHT-only fetch, no sockets.
         let tracker = TrackerHandle::start(&opts.tracker, store.clone()).await;
 
+        let paused = Arc::new(AtomicBool::new(false));
+        let retention_blocked = Arc::new(AtomicBool::new(false));
+        let pending_seeds = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let admission = Admission::new(
             store.clone(),
             opts.max_pending,
@@ -196,6 +202,11 @@ impl Crawler {
             opts.admission,
             Arc::clone(&hints),
             Instant::now(),
+        )
+        .storage_flags(
+            Arc::clone(&paused),
+            Arc::clone(&retention_blocked),
+            Arc::clone(&pending_seeds),
         );
         let admission_stop = CancellationToken::new();
         let admission_task = tokio::spawn(admission.run(rx, dht.clone(), admission_stop.clone()));
@@ -215,20 +226,47 @@ impl Crawler {
         // 2048 keys) and a full channel backpressures it. The claimer joins
         // the same set, so its panic fails the role loudly like any worker's.
         let (claim_tx, claim_rx) = claim_channel();
-        workers.spawn(Arc::clone(&fetcher).run_claimer(claim_tx, stop.clone()));
+        workers.spawn(Arc::clone(&fetcher).run_storage_claimer(
+            claim_tx,
+            stop.clone(),
+            Arc::clone(&paused),
+        ));
         for _ in 0..opts.fetch_workers {
             workers.spawn(Arc::clone(&fetcher).run_worker(Arc::clone(&claim_rx), stop.clone()));
         }
-        let scraper = Arc::new(Scraper::new(
-            store.clone(),
-            dht.clone(),
-            opts.scrape.clone(),
-        ));
+        let scraper = Arc::new(
+            Scraper::new(store.clone(), dht.clone(), opts.scrape.clone())
+                .required_families(opts.dht.bind_v4.is_some(), opts.dht.bind_v6.is_some()),
+        );
         for _ in 0..opts.scrape_workers {
             workers.spawn(Arc::clone(&scraper).run(stop.clone()));
         }
 
         let mut aux = JoinSet::new();
+        let maintenance = Arc::clone(&scraper);
+        let maintenance_stop = stop.clone();
+        let maintenance_paused = Arc::clone(&paused);
+        aux.spawn(async move {
+            maintenance
+                .maintenance(maintenance_stop, maintenance_paused)
+                .await
+        });
+        if let Some(database) = store.retention_store().cloned() {
+            let controller_stop = stop.clone();
+            let controller_tracker = tracker.clone();
+            aux.spawn(crate::storage::run(
+                opts.storage,
+                database,
+                scraper,
+                controller_tracker,
+                crate::storage::IngestState {
+                    paused,
+                    retention_blocked,
+                    pending_seeds,
+                },
+                controller_stop,
+            ));
+        }
         aux.spawn(export_dht_stats(
             dht.clone(),
             opts.stats_interval,
@@ -559,7 +597,10 @@ mod tests {
             o.tracker.announces_per_key,
             TrackerConfig::default().announces_per_key
         );
-        assert_eq!(o.tracker.scrape_fanout, TrackerConfig::default().scrape_fanout);
+        assert_eq!(
+            o.tracker.scrape_fanout,
+            TrackerConfig::default().scrape_fanout
+        );
         assert_eq!(o.dht.tuning.scrape_early_exit_quorum, 3);
         assert_eq!(o.dht.tuning.scrape_query_timeout, Duration::from_secs(10));
         assert_eq!(o.dht.tuning.scrape_node_cache_keys, 4096);
@@ -568,7 +609,10 @@ mod tests {
         assert_eq!(o.scrape_workers, 1);
         assert_eq!(o.scrape.threshold, 0);
         assert_eq!(o.max_pending, 2_000_000);
-        assert_eq!(o.limits.max_connections, Config::default().crawl.max_connections);
+        assert_eq!(
+            o.limits.max_connections,
+            Config::default().crawl.max_connections
+        );
         assert_eq!(o.limits.max_inflight_metadata_bytes, 1_073_741_824);
         assert_eq!(o.min_good_nodes, MIN_GOOD_NODES);
         let mut cfg = Config::default();

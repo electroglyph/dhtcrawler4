@@ -38,6 +38,15 @@ pub struct Cli {
 pub enum Command {
     /// Apply database migrations and store settings (owner credentials).
     Migrate,
+    /// Publish free-space readings for local storage mounts.
+    StorageSample {
+        #[arg(long)]
+        catalog: std::path::PathBuf,
+        #[arg(long)]
+        index: std::path::PathBuf,
+        #[arg(long)]
+        wal: Option<std::path::PathBuf>,
+    },
     /// Run the crawl role.
     Crawl,
     /// Run the index role.
@@ -155,6 +164,11 @@ async fn dispatch(
     out: &mut (dyn Write + Send),
 ) -> anyhow::Result<()> {
     match command {
+        Command::StorageSample {
+            catalog,
+            index,
+            wal,
+        } => crate::storage::sample(&cfg.storage, catalog, index, wal, shutdown_token()).await,
         Command::Crawl => logged(roles::crawl(&cfg, shutdown_token()).await),
         Command::Index { rebuild: false } => logged(roles::index(&cfg, shutdown_token()).await),
         Command::Index { rebuild: true } => {

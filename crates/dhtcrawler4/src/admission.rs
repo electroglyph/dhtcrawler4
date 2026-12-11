@@ -495,7 +495,10 @@ pub struct Admission<S> {
     single_sighting_admits: usize,
     /// Keys announced with `seed=1` since the last flush: live seeders that
     /// short-circuit their next scrape (bep33.md §4b win 6).
-    seed_announced: HashSet<DhtKey>,
+    seed_announced: crate::storage::SeedObservations,
+    seed_overflow: bool,
+    storage_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    retention_blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Removal-memory verdicts by key (bep33.md §4a): a synchronous PK
     /// lookup per discovery would kill throughput, so verdicts are cached
     /// here and refreshed in batch by [`Admission::flush`].
@@ -576,7 +579,10 @@ impl<S: CrawlStore> Admission<S> {
             hints,
             batch: HashMap::new(),
             single_sighting_admits: 0,
-            seed_announced: HashSet::new(),
+            seed_announced: Default::default(),
+            seed_overflow: false,
+            storage_paused: Default::default(),
+            retention_blocked: Default::default(),
             removal_cache: HashMap::new(),
             shed_sampler: false,
         }
@@ -623,11 +629,20 @@ impl<S: CrawlStore> Admission<S> {
             self.sources.clear();
         }
         if event.seed {
-            // A live seeder just proved itself: refresh its scrape clock
-            // at flush time (announce short-circuit, §4b win 6). The key
-            // still flows through the normal batch path below (its peer
-            // is a hint like any other).
-            self.seed_announced.insert(event.key);
+            let mut seeds = lock(&self.seed_announced);
+            if seeds.len() >= DISCOVERED_CHANNEL_CAPACITY {
+                self.seed_overflow = true;
+                self.retention_blocked
+                    .store(true, std::sync::atomic::Ordering::Release);
+            } else {
+                seeds.insert(event.key, chrono::Utc::now());
+            }
+        }
+        if self
+            .storage_paused
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
         }
         if self.dedup.contains(&event.key) {
             return;
@@ -789,6 +804,18 @@ impl<S: CrawlStore> Admission<S> {
     /// the batch keys for recheck on re-announce (fail closed: unknown
     /// cooldowns are never admitted unchecked); only the scrape-clock
     /// refresh stays best-effort.
+    pub(crate) fn storage_flags(
+        mut self,
+        paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        seeds: crate::storage::SeedObservations,
+    ) -> Self {
+        self.storage_paused = paused;
+        self.retention_blocked = blocked;
+        self.seed_announced = seeds;
+        self
+    }
+
     pub async fn flush(
         &mut self,
         cancel: Option<&CancellationToken>,
@@ -805,16 +832,47 @@ impl<S: CrawlStore> Admission<S> {
                 "reading queue depth failed; keeping the shed flag"
             ),
         }
-        let seeds: Vec<DhtKey> = self.seed_announced.iter().copied().collect();
-        self.seed_announced.clear();
-        if !seeds.is_empty()
-            && let Err(e) = self.store.refresh_scraped(&seeds).await
+        let observations: Vec<_> = lock(&self.seed_announced)
+            .iter()
+            .map(|(&key, &time)| (key, time))
+            .collect();
+        let seeds: Vec<DhtKey> = observations.iter().map(|&(key, _)| key).collect();
+        if !seeds.is_empty() {
+            let recorded = match self.store.retention_store() {
+                Some(store) => store.refresh_observed_seeds(&observations).await,
+                None => self.store.refresh_scraped(&seeds).await,
+            };
+            match recorded {
+                Ok(_) => lock(&self.seed_announced).clear(),
+                Err(error) => {
+                    self.retention_blocked
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    tracing::warn!(%error, "seed observation write failed; retaining the batch")
+                }
+            }
+        }
+        if self.seed_overflow {
+            if let Some(store) = self.store.retention_store() {
+                match store.invalidate_retention().await {
+                    Ok(()) => self.seed_overflow = false,
+                    Err(error) => {
+                        tracing::warn!(%error, "invalidating lost seed observations failed")
+                    }
+                }
+            } else {
+                self.seed_overflow = false;
+            }
+        }
+        if lock(&self.seed_announced).is_empty() && !self.seed_overflow {
+            self.retention_blocked
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        if self
+            .storage_paused
+            .load(std::sync::atomic::Ordering::Relaxed)
         {
-            tracing::warn!(
-                error = %e,
-                keys = seeds.len(),
-                "refresh_scraped failed; continuing with the batch"
-            );
+            self.batch.clear();
+            return Ok(ObserveOutcome::default());
         }
         if self.batch.is_empty() {
             self.single_sighting_admits = 0;

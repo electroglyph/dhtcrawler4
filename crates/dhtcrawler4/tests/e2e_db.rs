@@ -189,11 +189,12 @@ async fn scenario(options: PgConnectOptions) {
     note(started, "torrents announced");
 
     let cancel = CancellationToken::new();
+    let crawl_cancel = cancel.child_token();
     let crawler = Crawler::start(
         crawl_options(network.seed()),
         store.clone(),
         Arc::new(AtomicBool::new(false)),
-        cancel.clone(),
+        crawl_cancel.clone(),
     )
     .await
     .unwrap();
@@ -296,12 +297,62 @@ async fn scenario(options: PgConnectOptions) {
     assert!(detail.body.contains("e2e test torrent"));
     assert!(detail.body.contains("two.bin"));
 
-    // --- Shutdown ---
-    cancel.cancel();
+    // --- Confirmed purge through the database, feed and web ---
+    crawl_cancel.cancel();
     tokio::time::timeout(Duration::from_secs(30), crawler.join())
         .await
         .expect("the crawler did not stop")
         .unwrap();
+    let mut leader = store.storage_leader().await.unwrap().unwrap();
+    sqlx::query("UPDATE storage_state SET evidence_cutoff=now()-interval '7 days'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE torrents SET first_seen_at=now()-interval '40 days',
+        zero_since=now()-interval '24 hours', zero_latest=now(), zero_rounds=3,
+        retention_hold_until=NULL WHERE id=$1",
+    )
+    .bind(record_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let candidates = store.retention_candidates(10).await.unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|target| target.id)
+            .collect::<Vec<_>>(),
+        [record_id]
+    );
+    assert_eq!(
+        store
+            .purge_confirmed(&mut leader, &candidates, 10, chrono::Utc::now().timestamp(),)
+            .await
+            .unwrap(),
+        1
+    );
+    drop(leader);
+    wait_until(
+        "the purge to reach the search index",
+        Duration::from_secs(20),
+        || {
+            let search = search.clone();
+            async move { search_ids(&search, "e2e").await.is_empty() }
+        },
+    )
+    .await;
+    let listing = http(web_addr, "GET", "/search?q=e2e", &[], b"").await;
+    assert_eq!(listing.status, 200);
+    assert!(!listing.body.contains("e2e test torrent"));
+    assert_eq!(
+        http(web_addr, "GET", &detail_path, &[], b"").await.status,
+        404
+    );
+    assert!(store.get_by_key(&second_key).await.unwrap().is_some());
+
+    // --- Shutdown ---
+    cancel.cancel();
     indexer.await.unwrap().unwrap();
     server.await.unwrap().unwrap();
     drop(nodes);

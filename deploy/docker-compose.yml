@@ -25,6 +25,12 @@ x-dc4: &dc4
     DC4_DATABASE__HOST: db
     DC4_DATABASE__PASSWORD_FILE: /run/secrets/db_password
     DC4_LOG__FORMAT: json
+    DC4_STORAGE__MIN_FREE_GIB: "${DC4_STORAGE__MIN_FREE_GIB:-8}"
+    DC4_STORAGE__RECOVERY_MARGIN_GIB: "${DC4_STORAGE__RECOVERY_MARGIN_GIB:-2}"
+    DC4_STORAGE__RESERVE_GIB: "${DC4_STORAGE__RESERVE_GIB:-3}"
+    DC4_STORAGE__HEALTHY_POLL_SECS: "${DC4_STORAGE__HEALTHY_POLL_SECS:-300}"
+    DC4_STORAGE__LOW_POLL_SECS: "${DC4_STORAGE__LOW_POLL_SECS:-60}"
+    DC4_STORAGE__MODE: "${DC4_STORAGE__MODE:-active}"
     # Metrics and health listen inside the container; only the internal backend
     # network can reach them.
     DC4_METRICS__LISTEN: "0.0.0.0:9100"
@@ -83,6 +89,19 @@ services:
         condition: service_healthy
     mem_limit: 256m
 
+  storage-sampler:
+    <<: *dc4
+    command: ["storage-sample", "--catalog", "/storage-db", "--index", "/storage-index"]
+    network_mode: none
+    volumes:
+      - pgdata:/storage-db:ro
+      - index:/storage-index:ro
+      - storage-status:/run/dc4-storage
+    depends_on:
+      db:
+        condition: service_healthy
+    mem_limit: 64m
+
   crawl:
     <<: *dc4
     command: ["crawl"]
@@ -103,6 +122,7 @@ services:
                           # - "6881-6888:6881-6888/udp"
     volumes:
       - state:/var/lib/dhtcrawler4
+      - storage-status:/run/dc4-storage:ro
     networks: [backend, egress]
     depends_on:
       migrate:
@@ -130,6 +150,7 @@ services:
         target: db_password
     volumes:
       - index:/var/lib/dhtcrawler4/index
+      - storage-status:/run/dc4-storage:ro
     networks: [backend]
     depends_on:
       migrate:
@@ -188,6 +209,7 @@ volumes:
   pgdata: {}
   state: {}
   index: {}
+  storage-status: {}
 
 secrets:
   pg_superuser_password:

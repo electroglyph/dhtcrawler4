@@ -295,6 +295,28 @@ impl std::fmt::Debug for SearchIndex {
     }
 }
 
+#[derive(Debug)]
+struct StorageMergePolicy {
+    policy: tantivy::merge_policy::LogMergePolicy,
+    paused: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl tantivy::merge_policy::MergePolicy for StorageMergePolicy {
+    fn compute_merge_candidates(
+        &self,
+        segments: &[tantivy::SegmentMeta],
+    ) -> Vec<tantivy::merge_policy::MergeCandidate> {
+        if self
+            .paused
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Vec::new();
+        }
+        self.policy.compute_merge_candidates(segments)
+    }
+}
+
 impl SearchIndex {
     /// Opens the index in `dir`, creating the directory and index if needed.
     /// An index with another schema is [`SearchError::SchemaMismatch`].
@@ -369,11 +391,20 @@ impl SearchIndex {
     /// threads (Tantivy requires at least 15 MB per thread). Fails with a
     /// Tantivy lock error while another writer, in any process, is open.
     pub fn writer(&self, heap_bytes: usize) -> Result<IndexWriterHandle> {
+        self.writer_with_merge_gate(heap_bytes, None)
+    }
+
+    /// Open the writer with a running signal that suppresses new merge work.
+    pub fn writer_with_merge_gate(
+        &self,
+        heap_bytes: usize,
+        paused: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<IndexWriterHandle> {
         let writer = self.index.writer::<TantivyDocument>(heap_bytes)?;
         let mut policy = tantivy::merge_policy::LogMergePolicy::default();
         // Reclaim levels with a majority of deleted postings even if they contain few segments.
         policy.set_del_docs_ratio_before_merge(0.5);
-        writer.set_merge_policy(Box::new(policy));
+        writer.set_merge_policy(Box::new(StorageMergePolicy { policy, paused }));
         let checkpoint = self.checkpoint()?;
         Ok(IndexWriterHandle {
             writer,

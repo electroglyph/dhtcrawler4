@@ -77,9 +77,9 @@ scrape_workers = 1
 scrape_interval_secs = 604800
 # Rows claimed per scrape round.
 scrape_batch = 64
-# Consecutive dead scrapes before a tombstone.
+# Legacy setting accepted for older configuration files.
 max_scrape_failures = 2
-# A swarm is dead when its seeder estimate is at most this.
+# Legacy seeder estimate threshold. Retention requires qualified empty filters.
 scrape_seeder_threshold = 0
 # Per-RPC timeout of scrape queries (BEP 33 guidance).
 scrape_query_timeout_secs = 10
@@ -131,9 +131,8 @@ gave_up_purge_hours = 0
 # Interval of the tombstone-purge sweep, in seconds.
 scrape_sweep_secs = 600
 # Re-scrape interval of rows whose swarm is still unknown (30 days): unknown
-# rows cost lookups without answers, so they are re-polled less often. Must
-# be at least scrape_interval_secs.
-scrape_unknown_interval_secs = 2592000
+# rows are retried independently of the ordinary healthy-swarm interval.
+scrape_unknown_interval_secs = 21600
 # LRU size of the node-list cache reused as scrape start set; 0 disables.
 scrape_node_cache_keys = 4096
 # Agreeing nonzero responses that end a traversal early (live-only: a dead
@@ -172,3 +171,16 @@ listen = "127.0.0.1:9100"
 # "json" or "pretty"
 format = "json"
 level = "info"
+
+
+[storage]
+mode = "active"
+min_free_gib = 8
+recovery_margin_gib = 2
+reserve_gib = 3
+healthy_poll_secs = 300
+low_poll_secs = 60
+batch_rows = 100
+review_rows = 1000
+episode_max_rows = 5000
+sample_file = "/run/dc4-storage/sample.json"

@@ -14,6 +14,10 @@ use dc4_store::{
 
 /// What the crawl role needs from the database (the `dc4_crawler` user).
 pub trait CrawlStore: Clone + Send + Sync + 'static {
+    /// Access to the persisted retention state on database-backed crawlers.
+    fn retention_store(&self) -> Option<&Store> {
+        None
+    }
     fn with_claims(&self, _items: &[PendingItem]) -> Self {
         self.clone()
     }
@@ -170,6 +174,10 @@ pub trait CrawlStore: Clone + Send + Sync + 'static {
 }
 
 impl CrawlStore for Store {
+    fn retention_store(&self) -> Option<&Store> {
+        Some(self)
+    }
+
     async fn renew_batch(&self, keys: &[DhtKey], lease: Duration) -> Result<usize> {
         Store::renew_batch(self, keys, lease).await
     }
@@ -334,6 +342,14 @@ impl CrawlStore for Store {
 
 /// What the index role needs from the database (the `dc4_indexer` user).
 pub trait ChangeFeed: Clone + Send + Sync + 'static {
+    fn catalog_page(
+        &self,
+        after: i64,
+        upto: i64,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<IndexRow>>> + Send {
+        self.changes_since(after, upto, limit)
+    }
     /// See [`Store::high_water_mark`].
     fn high_water_mark(&self) -> impl Future<Output = Result<Option<i64>>> + Send;
     /// See [`Store::changes_since`].
@@ -346,6 +362,10 @@ pub trait ChangeFeed: Clone + Send + Sync + 'static {
 }
 
 impl ChangeFeed for Store {
+    async fn catalog_page(&self, after: i64, upto: i64, limit: i64) -> Result<Vec<IndexRow>> {
+        Store::catalog_page(self, after, upto, limit).await
+    }
+
     fn high_water_mark(&self) -> impl Future<Output = Result<Option<i64>>> + Send {
         Store::high_water_mark(self)
     }

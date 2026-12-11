@@ -36,6 +36,7 @@ pub mod peers;
 pub mod roles;
 pub mod scrape;
 pub mod signals;
+mod storage;
 pub mod stores;
 pub mod tracker;
 pub mod web;

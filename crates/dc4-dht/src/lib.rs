@@ -225,6 +225,8 @@ pub struct ScrapeReport {
     /// A dead verdict is only valid when every available family was
     /// attempted (both on dual-stack; v4 alone when the node has no v6).
     pub families_attempted: usize,
+    /// Distinct responder network prefixes that supplied empty seed filters.
+    pub empty_prefixes: Vec<std::net::IpAddr>,
 }
 
 impl ScrapeReport {
@@ -252,6 +254,11 @@ impl ScrapeReport {
         for peer in outcome.peers {
             if seen.insert(peer) {
                 self.peers.push(peer);
+            }
+        }
+        for prefix in outcome.empty_prefixes {
+            if !self.empty_prefixes.contains(&prefix) {
+                self.empty_prefixes.push(prefix);
             }
         }
         self.seed_filters.extend(outcome.seed_filters);
@@ -394,6 +401,20 @@ impl Dht {
                     report.merge_outcome(outcome);
                 }
             }
+        }
+        report
+    }
+
+    /// Check every routed family in parallel without reusing scrape-cache nodes.
+    pub async fn confirm_scrape(&self, key: DhtKey, timeout: Duration) -> ScrapeReport {
+        let deadline = after(Instant::now(), timeout);
+        let routed = route_sockets(&self.inner, &NodeId::from(key));
+        let lookups = routed
+            .iter()
+            .map(|sock| lookup::scrape_uncached(&self.inner, sock, key, deadline));
+        let mut report = ScrapeReport::default();
+        for outcome in join_all(lookups).await {
+            report.merge_outcome(outcome);
         }
         report
     }
@@ -587,6 +608,7 @@ mod scrape_tests {
             },
             aware,
             unaware: 1,
+            empty_prefixes: Vec::new(),
         }
     }
 

@@ -123,6 +123,7 @@ pub(crate) struct ScrapeOutcome {
     pub(crate) aware: usize,
     /// Responses without filter keys.
     pub(crate) unaware: usize,
+    pub(crate) empty_prefixes: Vec<std::net::IpAddr>,
 }
 
 /// The pure bookkeeping of one lookup.
@@ -153,6 +154,7 @@ struct Lookup {
     aware: usize,
     /// Scrape responses without filter keys.
     unaware: usize,
+    empty_prefixes: Vec<std::net::IpAddr>,
     /// Aware scrape responses whose own `BFsd` estimates nonzero (one live
     /// proof each, §4b win 2). Only these may end the traversal early; a
     /// dead verdict always needs the full traversal.
@@ -184,6 +186,7 @@ impl Lookup {
             peer_filters: Vec::new(),
             aware: 0,
             unaware: 0,
+            empty_prefixes: Vec::new(),
             live_proofs: 0,
         }
     }
@@ -337,6 +340,19 @@ impl Lookup {
                     if live {
                         self.live_proofs = self.live_proofs.saturating_add(1);
                     }
+                    if sd.iter().all(|byte| *byte == 0) {
+                        let prefix = match canonical_addr(addr).ip() {
+                            std::net::IpAddr::V4(ip) => {
+                                std::net::Ipv4Addr::from(u32::from(ip) & 0xffff_ff00).into()
+                            }
+                            std::net::IpAddr::V6(ip) => {
+                                std::net::Ipv6Addr::from(u128::from(ip) & (u128::MAX << 80)).into()
+                            }
+                        };
+                        if !self.empty_prefixes.contains(&prefix) {
+                            self.empty_prefixes.push(prefix);
+                        }
+                    }
                     self.seed_filters.push(*sd);
                     self.peer_filters.push(*pe);
                 }
@@ -391,6 +407,7 @@ impl Lookup {
             peer_filters: self.peer_filters,
             aware: self.aware,
             unaware: self.unaware,
+            empty_prefixes: self.empty_prefixes,
         }
     }
 
@@ -578,6 +595,25 @@ pub(crate) async fn scrape(
     .await;
     inner.scrape_cache_store(key, &lookup.closest_responded());
     lookup.scrape_outcome()
+}
+
+/// Confirm through the routing table without carrying over the scrape cache.
+pub(crate) async fn scrape_uncached(
+    inner: &Inner,
+    sock: &SocketNode,
+    key: DhtKey,
+    deadline: Instant,
+) -> ScrapeOutcome {
+    run(
+        inner,
+        sock,
+        NodeId::from(key),
+        Kind::Scrape,
+        Vec::new(),
+        deadline,
+    )
+    .await
+    .scrape_outcome()
 }
 
 /// Iterative fetch traversal for `key`: a `get_peers`
@@ -988,6 +1024,7 @@ mod tests {
             peer_filters: Vec::new(),
             aware: 0,
             unaware: 3,
+            empty_prefixes: Vec::new(),
         };
         assert_eq!(crate::bloom::estimate_or(&empty.seed_filters), None);
     }

@@ -914,3 +914,13 @@ How to read the output:
 ## License
 
 MIT. dhtcrawler4 follows the design of Kevin Lynx's dhtcrawler2, and his copyright notice is kept in [LICENSE.txt](LICENSE.txt).
+
+### Low disk space cleanup
+
+The 0.9 crawler uses the Compose `storage-sampler` service to read available bytes on the actual database and index volumes. It checks every five minutes while space is healthy and every minute near cleanup. The default `storage.min_free_gib = 8` starts cleanup after two distinct readings below 8 GiB. The default `storage.recovery_margin_gib = 2` stops cleanup at 10 GiB. Set `DC4_STORAGE__MIN_FREE_GIB` in the Compose environment or `deploy/.env` to override the minimum for both the sampler and crawler. Apply interval and reserve overrides through the same environment. Restart affected roles after changing startup configuration.
+
+Older torrents need three spaced rounds with qualifying empty DHT seed filters and a fresh confirmation before removal. Credible peer or seeder activity defers removal. An invalid disk sample suspends deletion. Below the emergency reserve the crawler pauses new queue growth and metadata claims. PostgreSQL may reuse space internally before the filesystem reports additional free bytes. The crawler stops after a bounded episode and reports when cleanup has failed to produce physical space.
+
+Use `storage.mode = "observe"` on the crawler to preview ranked candidates without deleting them or throttling intake. Use `storage.mode = "off"` to disable space-driven cleanup. For native deployments run `dhtcrawler4 storage-sample --catalog /path/to/pgdata --index /path/to/index` with the same sample-file path as the crawler. Supply `--wal` if WAL lives on its own mount. The bundled sampler assumes PostgreSQL uses the default volume layout.
+
+To upgrade, stop the old crawler, apply migration 14, then start the updated indexer, sampler and crawler. If the indexer reports that its checkpoint predates the retained delete feed, rebuild the index when enough workspace is available. Check `dc4_storage_free_bytes`, `dc4_storage_sample_valid` and `dc4_storage_purged_total` during initial operation.

@@ -103,10 +103,80 @@ pub enum ConfigError {
 pub struct Config {
     pub database: DatabaseConfig,
     pub crawl: CrawlConfig,
+    pub storage: StorageConfig,
     pub index: IndexConfig,
     pub web: WebSettings,
     pub metrics: MetricsConfig,
     pub log: LogConfig,
+}
+
+/// Behavior when the catalog filesystem is low on free space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageMode {
+    Active,
+    Observe,
+    Off,
+}
+
+/// Free-space sampling and purge budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StorageConfig {
+    pub mode: StorageMode,
+    pub min_free_gib: u64,
+    pub recovery_margin_gib: u64,
+    pub reserve_gib: u64,
+    pub healthy_poll_secs: u64,
+    pub low_poll_secs: u64,
+    pub batch_rows: i64,
+    pub review_rows: i64,
+    pub episode_max_rows: i64,
+    pub sample_file: PathBuf,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            mode: StorageMode::Active,
+            min_free_gib: 8,
+            recovery_margin_gib: 2,
+            reserve_gib: 3,
+            healthy_poll_secs: 300,
+            low_poll_secs: 60,
+            batch_rows: 100,
+            review_rows: 1_000,
+            episode_max_rows: 5_000,
+            sample_file: "/run/dc4-storage/sample.json".into(),
+        }
+    }
+}
+
+impl StorageConfig {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.reserve_gib == 0
+            || self.reserve_gib >= self.min_free_gib
+            || self.recovery_margin_gib == 0
+            || self
+                .min_free_gib
+                .checked_add(self.recovery_margin_gib)
+                .and_then(|size| size.checked_mul(1 << 30))
+                .is_none()
+            || self.low_poll_secs == 0
+            || self.healthy_poll_secs < self.low_poll_secs
+            || self.healthy_poll_secs > 86_400
+            || self.batch_rows <= 0
+            || self.batch_rows > 1000
+            || self.batch_rows > self.review_rows
+            || self.review_rows > self.episode_max_rows
+            || !self.sample_file.is_absolute()
+        {
+            return Err(invalid(
+                "invalid storage thresholds, sampling intervals or purge budgets",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `[database]`.
@@ -298,7 +368,7 @@ impl Default for CrawlConfig {
             tombstone_purge_hours: 1,
             gave_up_purge_hours: 0,
             scrape_sweep_secs: 600,
-            scrape_unknown_interval_secs: 30 * 24 * 60 * 60,
+            scrape_unknown_interval_secs: 6 * 60 * 60,
             scrape_node_cache_keys: 4096,
             scrape_early_exit_quorum: 3,
             tracker_enabled: true,
@@ -768,6 +838,7 @@ fn listen_addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
 impl Config {
     /// Checks every value the program depends on.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.storage.validate()?;
         self.validate_database()?;
         self.validate_crawl()?;
         self.validate_index()?;
@@ -962,15 +1033,9 @@ impl Config {
         check_range(
             "crawl.scrape_unknown_interval_secs",
             c.scrape_unknown_interval_secs,
-            7 * 24 * 60 * 60,
+            60 * 60,
             90 * 24 * 60 * 60,
         )?;
-        if c.scrape_unknown_interval_secs < c.scrape_interval_secs {
-            return Err(invalid(
-                "crawl.scrape_unknown_interval_secs must be at least crawl.scrape_interval_secs, \
-                 else unknown swarms are re-polled faster than live ones",
-            ));
-        }
         check_range(
             "crawl.scrape_node_cache_keys",
             c.scrape_node_cache_keys,
@@ -989,9 +1054,7 @@ impl Config {
         for t in &c.trackers {
             valid_tracker(t)?;
         }
-        if !c.tracker_list_url.trim().is_empty()
-            && !c.tracker_list_url.starts_with("http://")
-        {
+        if !c.tracker_list_url.trim().is_empty() && !c.tracker_list_url.starts_with("http://") {
             return Err(invalid(
                 "crawl.tracker_list_url must be empty or a plain-http URL (no TLS client; https cannot be fetched — point it at an http:// mirror or leave it empty)",
             ));
@@ -1508,7 +1571,8 @@ mod tests {
     }
 
     #[test]
-    fn cross_family_listen_addrs_overlap() {        let mut c = Config::default();
+    fn cross_family_listen_addrs_overlap() {
+        let mut c = Config::default();
         // IPv4 wildcard vs IPv6 loopback on the same port: distinct sockets
         // (an IPv4 wildcard never claims an IPv6 port).
         c.metrics.listen = "0.0.0.0:9100".parse().unwrap();
@@ -1684,7 +1748,7 @@ mod tests {
             ("DC4_CRAWL__TOMBSTONE_PURGE_HOURS", "169"),
             ("DC4_CRAWL__GAVE_UP_PURGE_HOURS", "169"),
             ("DC4_CRAWL__SCRAPE_SWEEP_SECS", "59"),
-            ("DC4_CRAWL__SCRAPE_UNKNOWN_INTERVAL_SECS", "86399"),
+            ("DC4_CRAWL__SCRAPE_UNKNOWN_INTERVAL_SECS", "3599"),
             ("DC4_CRAWL__SCRAPE_NODE_CACHE_KEYS", "65537"),
             ("DC4_CRAWL__SCRAPE_EARLY_EXIT_QUORUM", "1"),
             ("DC4_CRAWL__SCRAPE_EARLY_EXIT_QUORUM", "6"),
@@ -1762,18 +1826,13 @@ mod tests {
     }
 
     #[test]
-    fn scrape_intervals_are_ordered() {
-        // Equal is allowed (not faster); only strictly less is refused.
-        let ok = with_env(&[
+    fn scrape_intervals_validate_independently() {
+        let settings = [
             ("DC4_CRAWL__SCRAPE_INTERVAL_SECS", "604800"),
-            ("DC4_CRAWL__SCRAPE_UNKNOWN_INTERVAL_SECS", "604800"),
-        ]);
-        assert!(ok.is_ok(), "{ok:?}");
-        let err = with_env(&[
-            ("DC4_CRAWL__SCRAPE_INTERVAL_SECS", "1209600"),
-            ("DC4_CRAWL__SCRAPE_UNKNOWN_INTERVAL_SECS", "604800"),
-        ])
-        .unwrap_err();
+            ("DC4_CRAWL__SCRAPE_UNKNOWN_INTERVAL_SECS", "21600"),
+        ];
+        assert!(with_env(&settings).is_ok());
+        let err = with_env(&[("DC4_CRAWL__SCRAPE_UNKNOWN_INTERVAL_SECS", "60")]).unwrap_err();
         assert!(
             err.to_string().contains("scrape_unknown_interval_secs"),
             "{err}"
@@ -1853,7 +1912,7 @@ mod tests {
         assert_eq!(c.tombstone_purge_hours, 1);
         assert_eq!(c.gave_up_purge_hours, 0);
         assert_eq!(c.scrape_sweep_secs, 600);
-        assert_eq!(c.scrape_unknown_interval_secs, 2592000);
+        assert_eq!(c.scrape_unknown_interval_secs, 21600);
         assert_eq!(c.scrape_node_cache_keys, 4096);
         assert_eq!(c.scrape_early_exit_quorum, 3);
     }
