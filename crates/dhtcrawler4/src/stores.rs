@@ -39,6 +39,14 @@ pub trait CrawlStore: Clone + Send + Sync + 'static {
         n: i64,
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<PendingItem>>> + Send;
+    /// Optional priority claim for pending keys with an announced peer.
+    fn claim_announced(
+        &self,
+        _keys: &[DhtKey],
+        _lease: Duration,
+    ) -> impl Future<Output = Result<Vec<PendingItem>>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
     /// See [`Store::renew`].
     fn renew(&self, key: &DhtKey, lease: Duration) -> impl Future<Output = Result<bool>> + Send;
     /// Renew a worker batch and return the number of still-owned leases.
@@ -115,6 +123,17 @@ pub trait CrawlStore: Clone + Send + Sync + 'static {
         key: &DhtKey,
         seeders_est: u32,
     ) -> impl Future<Output = Result<()>> + Send;
+    fn note_fetch_estimates(
+        &self,
+        estimates: &[(DhtKey, u32)],
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            for &(key, count) in estimates {
+                self.note_fetch_estimate(&key, count).await?;
+            }
+            Ok(())
+        }
+    }
     /// See [`Store::trim_removed_keys`].
     fn trim_removed_keys(&self, cap: i64) -> impl Future<Output = Result<u64>> + Send;
     /// See [`Store::removed_keys_count`].
@@ -216,6 +235,10 @@ impl CrawlStore for Store {
         Store::claim_live(self, n, lease)
     }
 
+    async fn claim_announced(&self, keys: &[DhtKey], lease: Duration) -> Result<Vec<PendingItem>> {
+        Store::claim_announced(self, keys, lease).await
+    }
+
     fn renew(&self, key: &DhtKey, lease: Duration) -> impl Future<Output = Result<bool>> + Send {
         Store::renew(self, key, lease)
     }
@@ -288,6 +311,10 @@ impl CrawlStore for Store {
         seeders_est: u32,
     ) -> impl Future<Output = Result<()>> + Send {
         Store::note_fetch_estimate(self, key, seeders_est)
+    }
+
+    async fn note_fetch_estimates(&self, estimates: &[(DhtKey, u32)]) -> Result<()> {
+        Store::note_fetch_estimates(self, estimates).await
     }
 
     fn trim_removed_keys(&self, cap: i64) -> impl Future<Output = Result<u64>> + Send {

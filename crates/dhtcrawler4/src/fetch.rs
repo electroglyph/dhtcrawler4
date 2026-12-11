@@ -226,6 +226,11 @@ pub async fn claim_bulk<S: CrawlStore>(
     }
     // Liveness is read off the items, so a concurrent piggyback write
     // between the two phases still counts exactly.
+    count_claimed(&items);
+    Ok(items)
+}
+
+fn count_claimed(items: &[PendingItem]) {
     let live_now = items
         .iter()
         .filter(|i| i.seeders_est.is_some_and(|e| e > 0))
@@ -237,7 +242,6 @@ pub async fn claim_bulk<S: CrawlStore>(
     if unproven > 0 {
         metrics::counter!(METRIC_CLAIMED, "live" => "false").increment(unproven as u64);
     }
-    Ok(items)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -967,7 +971,12 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         // the loop ending. `None` when trackers are off.
         let mut triage: Option<Pin<Box<dyn Future<Output = Option<u32>> + Send>>> =
             self.tracker.clone().map(|t| {
-                let fut = async move { t.triage(key).await };
+                let fut = async move {
+                    tokio::time::timeout(Duration::from_secs(3), t.triage(key))
+                        .await
+                        .ok()
+                        .flatten()
+                };
                 Box::pin(fut) as Pin<Box<dyn Future<Output = Option<u32>> + Send>>
             });
         let mut announce: Option<Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send>>> = None;
@@ -1266,6 +1275,29 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         .await;
     }
 
+    async fn claim_for_workers(&self) -> Result<Vec<PendingItem>, StoreError> {
+        let lease = self.tuning.lease;
+        // Reserve at most one eighth of a scan for fresh announced peers.
+        let keys = lock(&self.hints).announced_for_claim((CLAIM_BULK / 8) as usize, Instant::now());
+        let mut announced = if keys.is_empty() {
+            Vec::new()
+        } else {
+            self.store.claim_announced(&keys, lease).await?
+        };
+        if !announced.is_empty() {
+            metrics::counter!("dc4_claimed_announced_total").increment(announced.len() as u64);
+            count_claimed(&announced);
+        }
+        match claim_bulk(&self.store, CLAIM_BULK - announced.len() as i64, lease).await {
+            Ok(other) => announced.extend(other),
+            Err(error) if announced.is_empty() => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "claim top-up failed after leasing announced keys")
+            }
+        }
+        Ok(announced)
+    }
+
     pub(crate) async fn run_storage_claimer(
         self: Arc<Self>,
         tx: mpsc::Sender<Vec<PendingItem>>,
@@ -1286,7 +1318,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                 }
             }
             metrics::gauge!(METRIC_CLAIM_CHAN_DEPTH).set(claim_chan_depth(&tx) as f64);
-            match claim_bulk(&self.store, CLAIM_BULK, self.tuning.lease).await {
+            match self.claim_for_workers().await {
                 Ok(items) if items.is_empty() => {
                     backoff = base;
                     let pause = self.idle_pause();

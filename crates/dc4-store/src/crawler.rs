@@ -456,6 +456,33 @@ impl Store {
             .bind(secs(lease))
             .fetch_all(&self.pool)
             .await?;
+        Self::claimed_items(rows)
+    }
+
+    /// Lease only due keys for which admission has a fresh announced peer.
+    pub async fn claim_announced(
+        &self,
+        keys: &[DhtKey],
+        lease: Duration,
+    ) -> Result<Vec<PendingItem>> {
+        let keys: Vec<_> = keys.iter().map(|k| k.as_bytes().as_slice()).collect();
+        let rows = sqlx::query(
+            "UPDATE pending p SET claim_token=pg_current_xact_id()::text::bigint,
+            lease_until=now()+make_interval(secs => $2) WHERE p.dht_key IN (
+                SELECT dht_key FROM pending WHERE dht_key=ANY($1::bytea[])
+                AND NOT gave_up AND next_attempt_at <= now()
+                AND (lease_until IS NULL OR lease_until < now())
+                ORDER BY dht_key FOR UPDATE SKIP LOCKED)
+            RETURNING p.claim_token, p.dht_key, p.attempts, p.seen_count, p.seeders_est",
+        )
+        .bind(keys)
+        .bind(secs(lease))
+        .fetch_all(&self.pool)
+        .await?;
+        Self::claimed_items(rows)
+    }
+
+    fn claimed_items(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<PendingItem>> {
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {
             let attempts: i32 = get(row, "attempts")?;
@@ -1310,6 +1337,26 @@ impl Store {
             .bind(est)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Apply one tracker batch to pending keys that still need metadata.
+    pub async fn note_fetch_estimates(&self, estimates: &[(DhtKey, u32)]) -> Result<()> {
+        let (keys, counts): (Vec<_>, Vec<_>) = estimates
+            .iter()
+            .filter_map(|(key, count)| {
+                Some((key.as_bytes().as_slice(), i32::try_from(*count).ok()?))
+            })
+            .unzip();
+        sqlx::query(
+            "UPDATE pending p SET seeders_est = v.count
+            FROM unnest($1::bytea[], $2::integer[]) v(key, count)
+            WHERE p.dht_key = v.key AND p.seeders_est IS DISTINCT FROM v.count",
+        )
+        .bind(keys)
+        .bind(counts)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

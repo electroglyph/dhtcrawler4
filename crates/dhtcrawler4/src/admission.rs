@@ -369,6 +369,7 @@ impl SourceTracker {
 /// Peers that announced a key, kept briefly so a fetch can try them before
 /// (and besides) a `get_peers` lookup. Memory only (R11).
 pub struct HintMap {
+    announced: LruCache<DhtKey, ()>,
     map: LruCache<DhtKey, Vec<(SocketAddr, Instant)>>,
     ttl: Duration,
 }
@@ -386,6 +387,7 @@ impl HintMap {
     pub fn new(keys: usize, ttl: Duration) -> Self {
         Self {
             map: LruCache::new(non_zero(keys)),
+            announced: LruCache::new(non_zero(keys)),
             ttl,
         }
     }
@@ -401,6 +403,23 @@ impl HintMap {
             peers.remove(0);
         }
         peers.push((peer, now));
+    }
+
+    pub(crate) fn announced_for_claim(&mut self, limit: usize, now: Instant) -> Vec<DhtKey> {
+        let mut keys = Vec::new();
+        for _ in 0..limit {
+            let Some((key, ())) = self.announced.pop_lru() else {
+                break;
+            };
+            if self.map.peek(&key).is_some_and(|peers| {
+                peers
+                    .iter()
+                    .any(|(_, seen)| now.saturating_duration_since(*seen) < self.ttl)
+            }) {
+                keys.push(key);
+            }
+        }
+        keys
     }
 
     /// Removes and returns the unexpired hints for `key`, newest first.
@@ -616,7 +635,11 @@ impl<S: CrawlStore> Admission<S> {
         if let Some(peer) = event.peer {
             match self.filter.accept(peer, own) {
                 Some(peer) => {
-                    lock(&self.hints).add(event.key, peer, now);
+                    let mut hints = lock(&self.hints);
+                    hints.add(event.key, peer, now);
+                    if source == Source::Announce && self.dedup.contains(&event.key) {
+                        hints.announced.put(event.key, ());
+                    }
                     metrics::counter!(METRIC_HINT_ADDED, "source" => source.as_str()).increment(1);
                 }
                 None => {
@@ -892,9 +915,14 @@ impl<S: CrawlStore> Admission<S> {
                 Ok(outcome) => {
                     let now = Instant::now();
                     let mut rotated = false;
+                    let mut hints = lock(&self.hints);
                     for o in &batch {
+                        if o.priority && hints.map.contains(&o.key) {
+                            hints.announced.put(o.key, ());
+                        }
                         rotated |= self.dedup.insert(&o.key, now);
                     }
+                    drop(hints);
                     if rotated {
                         self.sources.clear();
                     }

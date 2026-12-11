@@ -1,6 +1,8 @@
 //! Tracker hybrid: scrape triage plus one-shot announces.
 //!
-//! Every claimed key joins one global scrape batcher (74 keys or 200 ms).
+//! A bounded queue groups tracker requests into batches of up to 74 keys
+//! with a 200 ms collection window. Fetch workers can stop waiting while
+//! the batch completes and records its estimates.
 //! Each flush is scraped at a random subset of live trackers; keys with
 //! seeders land in the announce stage, the rest stay DHT-only. Announce
 //! results merge into the fetch dial queue like any other peers.
@@ -52,6 +54,7 @@ use crate::config::CrawlConfig;
 use crate::stores::CrawlStore;
 
 const BATCH_KEYS: usize = dc4_tracker::MAX_SCRAPE_HASHES;
+const MAX_SCRAPE_BATCHES: usize = 32;
 const BATCH_WINDOW: Duration = Duration::from_millis(200);
 const SWEEP_SECS: u64 = 3_600;
 /// Max concurrent announces: the spec's ~32 worker pool, implemented as
@@ -169,29 +172,13 @@ struct Pending {
     tx: oneshot::Sender<Option<u32>>,
 }
 
-/// Scrape batcher: collects claimed keys and flushes at 74 keys
-/// ([`BATCH_KEYS`] = one datagram) or every ~200 ms ([`BATCH_WINDOW`]),
-/// whichever comes first. Whoever fills the batch or times out flushes
-/// it; every pending key gets its verdict, so no key is left behind.
-struct ScrapeBatcher {
-    pending: Vec<Pending>,
-}
-
-impl ScrapeBatcher {
-    fn new() -> Self {
-        Self {
-            pending: Vec::new(),
-        }
-    }
-}
-
 /// The crawl role's handle: pool, batcher, budget, store. `None` in the
 /// fetcher means trackers are off and fetch is DHT-only.
 pub struct TrackerHandle<S> {
     pool: Arc<TrackerPool>,
     tuning: TrackerConfig,
     budget: PacketBudget,
-    batch: Mutex<ScrapeBatcher>,
+    batch: tokio::sync::mpsc::Sender<Pending>,
     announce_sem: Arc<Semaphore>,
     store: S,
 }
@@ -226,19 +213,48 @@ impl<S: CrawlStore> TrackerHandle<S> {
         metrics::gauge!(METRIC_LIST_SERVERS, "state" => "live").set(pool.live_count() as f64);
         metrics::gauge!(METRIC_LIST_SERVERS, "state" => "dead")
             .set(pool.known_count().saturating_sub(pool.live_count()) as f64);
-        Some(Arc::new(Self {
+        let (batch, mut requests) = tokio::sync::mpsc::channel(BATCH_KEYS * MAX_SCRAPE_BATCHES);
+        let handle = Arc::new(Self {
             pool,
             tuning,
             budget: PacketBudget::new(c.packets_per_sec),
-            batch: Mutex::new(ScrapeBatcher::new()),
+            batch,
             announce_sem: Arc::new(Semaphore::new(ANNOUNCE_CONCURRENCY)),
             store,
-        }))
+        });
+        let weak = Arc::downgrade(&handle);
+        tokio::spawn(async move {
+            let slots = Arc::new(Semaphore::new(MAX_SCRAPE_BATCHES));
+            while let Some(first) = requests.recv().await {
+                let Ok(slot) = slots.clone().acquire_owned().await else {
+                    break;
+                };
+                let mut pending = Vec::with_capacity(BATCH_KEYS);
+                pending.push(first);
+                let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
+                while pending.len() < BATCH_KEYS {
+                    let remaining = BATCH_KEYS - pending.len();
+                    match tokio::time::timeout_at(
+                        deadline,
+                        requests.recv_many(&mut pending, remaining),
+                    )
+                    .await
+                    {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                let Some(handle) = weak.upgrade() else { break };
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    handle.flush(pending).await;
+                });
+            }
+        });
+        Some(handle)
     }
 
-    /// Triage verdict for `key`: seeders when scraped, `None` when unknown
-    /// (DHT-only fallback). Joins the global batch: whoever fills it or
-    /// times out flushes it.
+    /// Submit one key. An overloaded batcher lets the caller continue with DHT.
     pub async fn triage(&self, key: DhtKey) -> Option<u32> {
         if self.pool.live_count() == 0 {
             metrics::counter!(METRIC_ANNOUNCES, "tracker" => "none", "outcome" => "no_live")
@@ -246,35 +262,14 @@ impl<S: CrawlStore> TrackerHandle<S> {
             return None;
         }
         let (tx, rx) = oneshot::channel();
-        let mut rx = rx;
-        let full = {
-            let mut batch = lock(&self.batch);
-            batch.pending.push(Pending { key, tx });
-            batch.pending.len() >= BATCH_KEYS
-        };
-        if !full {
-            // Someone else's flush usually resolves this first; on timeout
-            // take the batch and flush it ourselves (or find it done).
-            // Wait only the batch window: the flush itself (budget +
-            // scrape) happens after, so a low-rate single key pays ~200ms,
-            // not the scrape timeout on top.
-            let wait = BATCH_WINDOW;
-            tokio::select! {
-                v = &mut rx => return v.unwrap_or(None),
-                () = tokio::time::sleep(wait) => {}
-            }
+        if self.batch.try_send(Pending { key, tx }).is_err() {
+            metrics::counter!("dc4_tracker_triage_skipped_total").increment(1);
+            return None;
         }
-        self.flush().await;
         rx.await.unwrap_or(None)
     }
 
-    /// Flushes whatever is pending: scrape at a random subset, resolve
-    /// every verdict, refresh estimates.
-    async fn flush(&self) {
-        let pending: Vec<Pending> = std::mem::take(&mut lock(&self.batch).pending);
-        if pending.is_empty() {
-            return;
-        }
+    async fn flush(&self, pending: Vec<Pending>) {
         let keys: Vec<DhtKey> = pending.iter().map(|p| p.key).collect();
         let servers: Vec<LiveServer> = self.pool.pick_live(self.tuning.scrape_fanout as usize);
         if servers.is_empty() {
@@ -308,14 +303,14 @@ impl<S: CrawlStore> TrackerHandle<S> {
                 metrics::counter!(METRIC_SEED_HITS, "tracker" => label.clone()).increment(hits);
             }
         }
+        let estimates: Vec<_> = seeders.iter().map(|(&key, &count)| (key, count)).collect();
+        if !estimates.is_empty()
+            && let Err(error) = self.store.note_fetch_estimates(&estimates).await
+        {
+            tracing::debug!(%error, "recording tracker estimates failed");
+        }
         for p in pending {
-            let verdict = seeders.get(&p.key).copied();
-            if let Some(s) = verdict
-                && let Err(e) = self.store.note_fetch_estimate(&p.key, s).await
-            {
-                tracing::debug!(error = %e, "tracker triage note_fetch_estimate failed");
-            }
-            let _ = p.tx.send(verdict);
+            let _ = p.tx.send(seeders.get(&p.key).copied());
         }
     }
 

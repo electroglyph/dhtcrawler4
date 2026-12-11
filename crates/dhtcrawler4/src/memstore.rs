@@ -269,6 +269,7 @@ impl MemoryStore {
         n: i64,
         lease: Duration,
         live_only: bool,
+        keys: Option<&[DhtKey]>,
     ) -> Result<Vec<PendingItem>> {
         if n <= 0 {
             return Ok(Vec::new());
@@ -292,8 +293,9 @@ impl MemoryStore {
         let mut due: Vec<(u32, Option<u32>, Instant, DhtKey)> = state
             .pending
             .iter()
-            .filter(|(_, p)| {
-                !p.gave_up
+            .filter(|(key, p)| {
+                keys.is_none_or(|keys| keys.contains(key))
+                    && !p.gave_up
                     && p.next_attempt <= now
                     && p.lease_until.is_none_or(|l| l < now)
                     && (!live_only || p.seeders.is_some_and(|e| e > 0))
@@ -393,11 +395,16 @@ impl CrawlStore for MemoryStore {
     }
 
     async fn claim(&self, n: i64, lease: Duration) -> Result<Vec<PendingItem>> {
-        self.claim_with(n, lease, false).await
+        self.claim_with(n, lease, false, None).await
+    }
+
+    async fn claim_announced(&self, keys: &[DhtKey], lease: Duration) -> Result<Vec<PendingItem>> {
+        self.claim_with(keys.len() as i64, lease, false, Some(keys))
+            .await
     }
 
     async fn claim_live(&self, n: i64, lease: Duration) -> Result<Vec<PendingItem>> {
-        self.claim_with(n, lease, true).await
+        self.claim_with(n, lease, true, None).await
     }
 
     async fn renew(&self, key: &DhtKey, lease: Duration) -> Result<bool> {

@@ -2,6 +2,11 @@
 
 Forked from upstream at `3350799` (2026-09-17, merge of Rust rewrite).
 
+## 0.9.1
+
+- Fetch workers wait up to three seconds for tracker triage. A bounded background worker owns scrape batches through completion and persists pending-key estimates in bulk. A fetch that finishes early can release its slot while other keys in the batch still receive results.
+- Give fresh peer announcements up to one eighth of each claim batch. Candidates pass the usual queue eligibility, lease, peer filtering, and metadata verification checks. The remaining capacity follows the existing live-first queue order.
+
 ## 0.9.0
 
 - Monitor available disk space and run bounded cleanup below a configurable 8 GiB threshold by default. The Compose deployment includes the disk sampler.
