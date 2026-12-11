@@ -2,6 +2,16 @@
 
 Forked from upstream at `3350799` (2026-09-17, merge of Rust rewrite).
 
+## 0.8.2
+
+For an existing deployment, stop the old crawler, apply migration 13 with the new migration binary, then start the upgraded roles. Older crawler binaries can still write queue outcomes without a claim token.
+
+- Make crawler transactions that can advance the search feed durable. Bind fetch-worker writes and renewals to their claim, batch lease renewals, and share a queue-depth read between admission thresholds.
+- Date seeder counts from completed measurements and discard scrape results superseded by a newer claim or liveness update. Migration 13 leaves historical estimates undated until measured again. Search labels the page-local seeder sort explicitly.
+- Search listings omit file previews. Index the full supported stored path list, group small feed pages during catch-up, and allow merges to reclaim levels with heavily deleted segments. Existing documents gain expanded path coverage when reindexed. Rebuild the generation to update the entire corpus.
+- Check search deadlines between segments, publish queue and execution latency, and let a coalesced request finish cache cleanup after another caller disconnects. A segment already executing may finish after the response deadline.
+- Reuse verified metadata digests through parsing and move completed records into batch writes. Correct the role-verification script's expected privilege for tombstone purges.
+
 ## 0.8.1
 
 - Scrape verdicts: a v4-only aware zero estimate now classifies as dead (instead of unknown forever) when the node holds no IPv6 sockets — death needs every available family, not both unconditionally. New `Dht::has_v6()` feeds the classifier per scrape; dual-stack behavior is unchanged. Dead swarms reach the tombstone path via `max_scrape_failures` instead of re-scraping on the unknown interval. No config changes.

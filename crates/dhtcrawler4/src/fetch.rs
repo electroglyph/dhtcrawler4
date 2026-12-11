@@ -625,7 +625,10 @@ pub fn inspect(key: &DhtKey, info: &[u8]) -> Inspection {
     if dc4_torrent::verify(key, info).is_none() {
         return Inspection::Mismatch;
     }
-    let parsed = dc4_torrent::parse_info_visit(info, &mut |_| {});
+    classify_metadata(dc4_torrent::parse_info(info))
+}
+
+fn classify_metadata(parsed: Result<TorrentMeta, dc4_torrent::ParseError>) -> Inspection {
     match parsed {
         Err(_) => Inspection::Invalid,
         Ok(meta) if meta.private => Inspection::Private,
@@ -713,14 +716,14 @@ impl RenewalGuard {
             let mut ticker = tokio::time::interval_at(after(Instant::now(), every), every);
             loop {
                 ticker.tick().await;
-                for key in &keys {
-                    match store.renew(key, lease).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            tracing::debug!("a queue lease was lost during a fetch");
-                        }
-                        Err(e) => tracing::warn!(error = %e, "renewing a queue lease failed"),
-                    }
+                match store.renew_batch(&keys, lease).await {
+                    Ok(n) if n < keys.len() => tracing::debug!(
+                        renewed = n,
+                        expected = keys.len(),
+                        "some queue leases were lost"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error=%e, "renewing queue leases failed"),
                 }
             }
         })))
@@ -734,19 +737,20 @@ impl Drop for RenewalGuard {
 }
 
 enum Obtained {
-    Metadata(Vec<u8>),
+    Metadata(dc4_torrent::VerifiedInfo),
     NoPeers,
     Failed,
 }
 
 /// Everything the fetch workers share.
+#[derive(Clone)]
 pub struct Fetcher<S, P> {
     store: S,
     peers: P,
     filter: PeerFilter,
     hints: SharedHints,
     limiter: Arc<DestinationLimiter>,
-    connections: Semaphore,
+    connections: Arc<Semaphore>,
     byte_budget: Arc<Semaphore>,
     max_metadata: usize,
     tuning: FetchTuning,
@@ -810,7 +814,9 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
             filter,
             hints,
             limiter: DestinationLimiter::new(destinations),
-            connections: Semaphore::new(limits.max_connections.clamp(1, Semaphore::MAX_PERMITS)),
+            connections: Arc::new(Semaphore::new(
+                limits.max_connections.clamp(1, Semaphore::MAX_PERMITS),
+            )),
             byte_budget: Arc::new(Semaphore::new(budget_permits)),
             max_metadata: limits.max_metadata_bytes,
             tuning,
@@ -854,10 +860,11 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
             Obtained::NoPeers => Staged::Missing,
             Obtained::Failed => Staged::Failed,
             Obtained::Metadata(info) => {
-                let key = item.dht_key;
-                let inspection = tokio::task::spawn_blocking(move || inspect(&key, &info))
-                    .await
-                    .unwrap_or(Inspection::Invalid);
+                // obtain accepts bytes only after the peer layer verifies the key.
+                let inspection =
+                    tokio::task::spawn_blocking(move || classify_metadata(info.parse()))
+                        .await
+                        .unwrap_or(Inspection::Invalid);
                 match inspection {
                     Inspection::Mismatch => Staged::Failed,
                     Inspection::Invalid => Staged::Doomed(FetchOutcome::ParseError),
@@ -902,8 +909,12 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
 
     /// Fetches, checks and stores one claimed key.
     pub async fn process(&self, item: &PendingItem) -> FetchOutcome {
-        let staged = self.fetch_item(item).await;
-        self.store_one(item, staged).await
+        let worker = Self {
+            store: self.store.with_claims(std::slice::from_ref(item)),
+            ..self.clone()
+        };
+        let staged = worker.fetch_item(item).await;
+        worker.store_one(item, staged).await
     }
 
     async fn obtain(&self, key: DhtKey, est: Option<u32>) -> Obtained {
@@ -1161,7 +1172,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         peer: SocketAddr,
         key: DhtKey,
         permit: DestPermit,
-    ) -> Result<Vec<u8>, FetchError> {
+    ) -> Result<dc4_torrent::VerifiedInfo, FetchError> {
         let Ok(_slot) = self.connections.acquire().await else {
             return Err(FetchError::BudgetClosed);
         };
@@ -1177,7 +1188,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         // peers that connected. The dialable pre-filter still applies inside
         // `Inner::offer_live`.
         let live = self.peers.clone();
-        let result = dc4_peer::fetch_metadata_with_hook(peer, key, &limits, move || {
+        let result = dc4_peer::fetch_verified_with_hook(peer, key, &limits, move || {
             live.note_live_addr(peer)
         })
         .await;
@@ -1315,7 +1326,11 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
             };
             match batch {
                 Some(batch) => {
-                    self.process_batch(&batch).await;
+                    let worker = Self {
+                        store: self.store.with_claims(&batch),
+                        ..self.as_ref().clone()
+                    };
+                    worker.process_batch(&batch).await;
                 }
                 None => break,
             }
@@ -1354,20 +1369,20 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         // batched write records one `store` stage observation.
         let t_store = Instant::now();
         if !readies.is_empty() {
-            let pairs: Vec<(DhtKey, NewTorrent)> = readies
-                .iter()
-                .map(|(item, t)| (item.dht_key, t.clone()))
-                .collect();
+            let (ready_items, pairs): (Vec<_>, Vec<_>) = readies
+                .into_iter()
+                .map(|(item, torrent)| (item, (item.dht_key, torrent)))
+                .unzip();
             match self.store.complete_batch(&pairs).await {
                 Ok(ids) => {
-                    debug_assert_eq!(ids.len(), readies.len());
-                    for (item, _) in &readies {
+                    debug_assert_eq!(ids.len(), ready_items.len());
+                    for item in ready_items {
                         self.emit(item, FetchOutcome::Ok);
                     }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "batched completion failed; storing one key at a time");
-                    for (item, t) in readies {
+                    for (item, (_, t)) in ready_items.into_iter().zip(pairs) {
                         let outcome = self.store_ready(item.dht_key, t).await;
                         self.emit(item, outcome);
                     }
@@ -1867,6 +1882,7 @@ mod tests {
 
     fn item(key: DhtKey) -> PendingItem {
         PendingItem {
+            claim_token: 0,
             dht_key: key,
             attempts: 0,
             seen_count: 1,
@@ -2108,6 +2124,7 @@ mod tests {
         let live_key = DhtKey([61; 20]);
         let store = ScriptedClaims {
             live: vec![PendingItem {
+                claim_token: 0,
                 dht_key: live_key,
                 attempts: 1,
                 seen_count: 2,
@@ -2134,6 +2151,7 @@ mod tests {
         let live_key = DhtKey([64; 20]);
         let store = ScriptedClaims {
             live: vec![PendingItem {
+                claim_token: 0,
                 dht_key: live_key,
                 attempts: 1,
                 seen_count: 2,

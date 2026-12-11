@@ -16,7 +16,7 @@ use crate::wire::{
 use crate::{
     ADVERTISED_REQQ, BYTE_BUDGET_UNIT, CLIENT_VERSION, FetchError, FetchLimits,
     MAX_FRAME_AFTER_EXT_HANDSHAKE, MAX_FRAME_BEFORE_EXT_HANDSHAKE, MAX_REJECTS_SENT,
-    OUR_UT_METADATA_ID, PEER_ID_PREFIX, verify_metadata,
+    OUR_UT_METADATA_ID, PEER_ID_PREFIX,
 };
 
 /// Read buffer size for the peer connection.
@@ -44,6 +44,18 @@ pub async fn fetch_metadata_with_hook(
     limits: &FetchLimits,
     on_connect: impl FnOnce() + Send,
 ) -> Result<Vec<u8>, FetchError> {
+    fetch_verified_with_hook(peer, key, limits, on_connect)
+        .await
+        .map(dc4_torrent::VerifiedInfo::into_bytes)
+}
+
+/// Fetch metadata while retaining the digests for the parser.
+pub async fn fetch_verified_with_hook(
+    peer: SocketAddr,
+    key: DhtKey,
+    limits: &FetchLimits,
+    on_connect: impl FnOnce() + Send,
+) -> Result<dc4_torrent::VerifiedInfo, FetchError> {
     let result = match tokio::time::timeout(
         limits.total,
         fetch_inner(peer, key, limits, on_connect),
@@ -90,7 +102,7 @@ async fn fetch_inner(
     key: DhtKey,
     limits: &FetchLimits,
     on_connect: impl FnOnce() + Send,
-) -> Result<Vec<u8>, FetchError> {
+) -> Result<dc4_torrent::VerifiedInfo, FetchError> {
     let stream = match tokio::time::timeout(limits.connect, TcpStream::connect(peer)).await {
         Err(_) => return Err(FetchError::Timeout),
         Ok(Err(e)) => return Err(FetchError::Connect(e.kind())),
@@ -231,12 +243,12 @@ async fn fetch_inner(
     drop(wr);
 
     let info = assembly.finish()?;
-    if !verify_metadata(&key, &info) {
-        return Err(FetchError::HashMismatch);
-    }
-    // Permits are held through verification and released here.
-    drop(budget);
-    Ok(info)
+    tokio::task::spawn_blocking(move || {
+        let _budget = budget;
+        dc4_torrent::VerifiedInfo::new(&key, info).ok_or(FetchError::HashMismatch)
+    })
+    .await
+    .map_err(|_| FetchError::BudgetClosed)?
 }
 
 /// Permits held from [`FetchLimits::byte_budget`] for one fetch.

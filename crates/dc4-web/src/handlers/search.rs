@@ -47,7 +47,7 @@ const SORT_CHOICES: [(Sort, &str); 5] = [
     (Sort::Newest, "Newest"),
     (Sort::Size, "Largest"),
     (Sort::Seen, "Most seen"),
-    (Sort::Seeders, "Most seeders"),
+    (Sort::Seeders, "Most seeders on page"),
 ];
 
 /// A parameter that is present but unusable.
@@ -193,34 +193,25 @@ pub(crate) async fn execute<B: Backend>(
         page,
         per_page,
     };
-    match st.cache.pre_search(&key, &st.search) {
-        // Disabled: today's uncached path, without even a stamp read.
+    let cell = match st.cache.pre_search(&key, &st.search) {
         None => {
             let (results, _) = run_search(&st.search, text, parsed, page, per_page, sort).await?;
-            hydrate(st, &results, sort).await
+            return hydrate(st, &results, sort).await;
         }
-        Some(PreSearch::Hit(results)) => hydrate(st, &results, sort).await,
-        Some(PreSearch::Lead(cell)) => {
-            let flight = cell
-                .get_or_init(|| run_flight(&st.search, text, parsed, page, per_page, sort))
-                .await;
-            let flight: Arc<Flight> = Arc::clone(flight);
-            st.cache.install(&key, &cell, flight.clone());
-            match flight.as_ref() {
-                Ok((results, _)) => hydrate(st, results, sort).await,
-                Err(failure) => Err(clone_failure(failure)),
-            }
-        }
+        Some(PreSearch::Hit(results)) => return hydrate(st, &results, sort).await,
+        Some(PreSearch::Lead(cell)) => cell,
         Some(PreSearch::Wait(cell)) => {
             metrics::counter!(metric_names::SEARCH_CACHE_COALESCED).increment(1);
-            let flight = cell
-                .get_or_init(|| run_flight(&st.search, text, parsed, page, per_page, sort))
-                .await;
-            match flight.as_ref() {
-                Ok((results, _)) => hydrate(st, results, sort).await,
-                Err(failure) => Err(clone_failure(failure)),
-            }
+            cell
         }
+    };
+    let flight = cell
+        .get_or_init(|| run_flight(&st.search, text, parsed, page, per_page, sort))
+        .await;
+    st.cache.install(&key, &cell, Arc::clone(flight));
+    match flight.as_ref() {
+        Ok((results, _)) => hydrate(st, results, sort).await,
+        Err(failure) => Err(clone_failure(failure)),
     }
 }
 
@@ -293,7 +284,7 @@ async fn hydrate<B: Backend>(
     let records = if ids.is_empty() {
         Vec::new()
     } else {
-        match st.backend.get_many(&ids).await {
+        match st.backend.search_summaries(&ids).await {
             Ok(records) => records,
             Err(e) => {
                 log_backend_error(&e, "search results");

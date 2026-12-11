@@ -261,26 +261,19 @@ impl<S: CrawlStore> Scraper<S> {
             match verdict {
                 ScrapeVerdict::Live { est } => {
                     metrics::counter!(METRIC_SCRAPES, "outcome" => "live").increment(1);
-                    records.push((item.id, Some(*est), 0));
+                    records.push((item.clone(), *est, 0));
                 }
                 ScrapeVerdict::Dead { est } => {
                     dead = dead.saturating_add(1);
                     let failures = item.scrape_failures.saturating_add(1);
                     if failures >= self.tuning.max_failures {
                         metrics::counter!(METRIC_SCRAPES, "outcome" => "dead").increment(1);
-                        match self
-                            .store
-                            .tombstone_dead(item.id, item.last_seen_at, item.change_seq)
-                            .await
-                        {
+                        match self.store.tombstone_claim(item).await {
                             Ok(true) => {
                                 metrics::counter!(METRIC_TOMBSTONES).increment(1);
                             }
                             Ok(false) => {
-                                // The row changed since the claim (a fetch won
-                                // the race): record the scrape instead of
-                                // wiping fresh data.
-                                records.push((item.id, Some(*est), failures));
+                                // Newer evidence wins. Discard the stale result.
                             }
                             Err(e) => {
                                 tracing::error!(error = %e, id = item.id, "tombstone_dead failed");
@@ -288,18 +281,18 @@ impl<S: CrawlStore> Scraper<S> {
                         }
                     } else {
                         metrics::counter!(METRIC_SCRAPES, "outcome" => "dying").increment(1);
-                        records.push((item.id, Some(*est), failures));
+                        records.push((item.clone(), *est, failures));
                     }
                 }
                 ScrapeVerdict::Unknown => {
                     metrics::counter!(METRIC_SCRAPES, "outcome" => "unknown").increment(1);
                     unknown = unknown.saturating_add(1);
-                    records.push((item.id, item.seeders_est, item.scrape_failures));
+                    // The claim already scheduled the next attempt. An unknown result has no new measurement.
                 }
             }
         }
         if !records.is_empty()
-            && let Err(e) = self.store.record_scrapes(&records).await
+            && let Err(e) = self.store.record_claimed_scrapes(&records).await
         {
             tracing::error!(error = %e, rows = records.len(), "record_scrapes failed");
         }
@@ -434,12 +427,12 @@ mod tests {
         let mut single = dead.clone();
         single.families_attempted = 1;
         assert_eq!(classify(&single, 0, true), ScrapeVerdict::Unknown);
-        assert_eq!(
-            classify(&single, 0, false),
-            ScrapeVerdict::Dead { est: 0 }
-        );
+        assert_eq!(classify(&single, 0, false), ScrapeVerdict::Dead { est: 0 });
         // No aware responses: unknown with or without v6 (no estimate).
-        assert_eq!(classify(&empty_report(0, 2), 0, true), ScrapeVerdict::Unknown);
+        assert_eq!(
+            classify(&empty_report(0, 2), 0, true),
+            ScrapeVerdict::Unknown
+        );
         assert_eq!(
             classify(&empty_report(0, 0), 0, false),
             ScrapeVerdict::Unknown
@@ -453,10 +446,7 @@ mod tests {
             classify(&r, est.saturating_sub(1), true),
             ScrapeVerdict::Live { est: as_u32 }
         );
-        assert_eq!(
-            classify(&r, est, true),
-            ScrapeVerdict::Dead { est: as_u32 }
-        );
+        assert_eq!(classify(&r, est, true), ScrapeVerdict::Dead { est: as_u32 });
     }
 
     #[test]

@@ -107,8 +107,7 @@ pub(crate) enum Detail {
 /// (R8).
 ///
 /// Every listed path is prepared within the same [`MAX_LISTED_PATH_CHARS`]
-/// budget it would be listed with. Result lists prepare the same file
-/// paths they would list, so nothing displayed is unchecked.
+/// budget it would be listed with.
 pub(crate) fn show(record: &TorrentRecord, detail: Detail) -> Shown {
     let mut name = text::sanitize_display(&record.name, MAX_NAME_CHARS);
     if name.is_empty() {
@@ -117,17 +116,14 @@ pub(crate) fn show(record: &TorrentRecord, detail: Detail) -> Shown {
     let mut files = Vec::new();
     let mut files_cut = false;
     let mut budget = MAX_LISTED_PATH_CHARS;
-    for file in &record.files {
-        let path = text::sanitize_display(&file.path, MAX_PATH_CHARS);
-        let Some(rest) = budget.checked_sub(path.chars().count()) else {
-            // Past the budget paths are neither listed nor shown: on detail
-            // pages the list is marked truncated, on result lists there is
-            // nothing to list either way.
-            files_cut = detail == Detail::WithFiles;
-            break;
-        };
-        budget = rest;
-        if detail == Detail::WithFiles {
+    if detail == Detail::WithFiles {
+        for file in &record.files {
+            let path = text::sanitize_display(&file.path, MAX_PATH_CHARS);
+            let Some(rest) = budget.checked_sub(path.chars().count()) else {
+                files_cut = true;
+                break;
+            };
+            budget = rest;
             files.push(FileRow {
                 path,
                 size: file.size,

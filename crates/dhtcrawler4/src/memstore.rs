@@ -316,6 +316,7 @@ impl MemoryStore {
             if let Some(p) = state.pending.get_mut(&key) {
                 p.lease_until = Some(now + lease);
                 out.push(PendingItem {
+                    claim_token: 0,
                     dht_key: key,
                     attempts: p.attempts,
                     seen_count: p.seen,
@@ -552,6 +553,7 @@ impl CrawlStore for MemoryStore {
             });
             sc.last_scraped = Some(now);
             out.push(ScrapeItem {
+                claimed_at: Utc::now(),
                 id: sc.id,
                 dht_key: key,
                 seeders_est: sc.est,

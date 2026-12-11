@@ -101,7 +101,7 @@ macro_rules! torrent_columns_base {
     () => {
         "t.id, t.dht_key, t.info_hash_v1, t.info_hash_v2, t.name, t.total_size, t.file_count, \
          t.files_truncated, t.piece_length, t.seen_count, t.first_seen_at, \
-         t.last_seen_at, t.last_scraped_at, t.seeders_est, t.change_seq, \
+         t.last_seen_at, t.seeders_measured_at AS last_scraped_at, t.seeders_est, t.change_seq, \
          t.deleted_at"
     };
 }
@@ -172,6 +172,7 @@ impl TorrentRecord {
 /// A leased queue item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingItem {
+    pub claim_token: i64,
     pub dht_key: DhtKey,
     /// Failed attempts so far.
     pub attempts: u32,
@@ -188,6 +189,7 @@ pub struct PendingItem {
 /// wiping the row, so a concurrent fetch is never clobbered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrapeItem {
+    pub claimed_at: DateTime<Utc>,
     pub id: i64,
     pub dht_key: DhtKey,
     /// Last aware estimate, if any; `None` means never scraped or only
@@ -204,6 +206,7 @@ impl ScrapeItem {
         let est: Option<i32> = get(row, "seeders_est")?;
         let failures: i32 = get(row, "scrape_failures")?;
         Ok(ScrapeItem {
+            claimed_at: get(row, "last_scraped_at")?,
             id: get(row, "id")?,
             dht_key: dht_key_col(row, "dht_key")?,
             seeders_est: est

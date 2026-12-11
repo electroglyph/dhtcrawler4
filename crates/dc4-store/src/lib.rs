@@ -177,6 +177,8 @@ const V2_LEN: usize = 32;
 /// Errors from the store.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("queue claim expired or reassigned")]
+    LostClaim,
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("migration error: {0}")]
@@ -200,6 +202,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: PgPool,
+    claims: Option<std::sync::Arc<std::collections::BTreeMap<dc4_core::DhtKey, i64>>>,
 }
 
 impl Store {
@@ -223,14 +226,14 @@ impl Store {
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .connect_with(session_options(options))
             .await?;
-        Ok(Store { pool })
+        Ok(Store { pool, claims: None })
     }
 
     /// Wraps an existing pool. Build its connect options with
     /// [`session_options`] so that its connections get the store's session
     /// settings.
     pub fn from_pool(pool: PgPool) -> Store {
-        Store { pool }
+        Store { pool, claims: None }
     }
 
     /// The underlying pool.
@@ -268,10 +271,12 @@ pub fn session_options(options: PgConnectOptions) -> PgConnectOptions {
 /// Takes the change-feed lock in shared mode for the current transaction.
 /// Call it before taking any other lock.
 async fn lock_change_shared(conn: &mut PgConnection) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-        .bind(CHANGE_LOCK_KEY)
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared($1), set_config('synchronous_commit', 'on', true)",
+    )
+    .bind(CHANGE_LOCK_KEY)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

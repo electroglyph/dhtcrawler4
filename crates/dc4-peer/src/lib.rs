@@ -28,10 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dc4_core::DhtKey;
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
 
-pub use fetch::{fetch_metadata, fetch_metadata_with_hook};
+pub use fetch::{fetch_metadata, fetch_metadata_with_hook, fetch_verified_with_hook};
 
 /// Default TCP connect timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -174,10 +172,7 @@ impl From<std::io::Error> for FetchError {
 
 /// True when SHA-1(`info`) equals `key`, or the first 20 bytes of SHA-256(`info`) do.
 pub fn verify_metadata(key: &DhtKey, info: &[u8]) -> bool {
-    if Sha1::digest(info).as_slice() == key.0.as_slice() {
-        return true;
-    }
-    Sha256::digest(info).get(..DhtKey::LEN) == Some(key.0.as_slice())
+    dc4_torrent::verify(key, info).is_some()
 }
 
 /// Entry points for the fuzz harness (`fuzz/`). Not a stable API.

@@ -105,6 +105,15 @@ impl Store {
     /// in stored order; `file_count` is the full count. Use
     /// [`Store::get_by_key`] for a longer list.
     pub async fn get_many(&self, ids: &[i64]) -> Result<Vec<TorrentRecord>> {
+        self.get_many_projection(ids, true).await
+    }
+
+    /// Visible search summaries in input order, omitting file previews.
+    pub async fn search_summaries(&self, ids: &[i64]) -> Result<Vec<TorrentRecord>> {
+        self.get_many_projection(ids, false).await
+    }
+
+    async fn get_many_projection(&self, ids: &[i64], preview: bool) -> Result<Vec<TorrentRecord>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -114,11 +123,14 @@ impl Store {
             )));
         }
         let max_files = i64::try_from(GET_MANY_MAX_FILES).unwrap_or(i64::MAX);
-        let rows = sqlx::query(GET_MANY_SQL)
-            .bind(ids)
-            .bind(max_files)
-            .fetch_all(&self.pool)
-            .await?;
+        let query = if preview {
+            sqlx::query(GET_MANY_SQL).bind(ids).bind(max_files)
+        } else {
+            sqlx::query(concat!("SELECT ", torrent_columns_base!(),
+                ", '[]'::jsonb AS files, t.file_count > 0 AS cut FROM unnest($1::bigint[]) WITH ORDINALITY u(id, ord) JOIN torrents t ON t.id=u.id WHERE ",
+                visible_sql!(), " ORDER BY u.ord")).bind(ids)
+        };
+        let rows = query.fetch_all(&self.pool).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut record = TorrentRecord::from_row(row)?;

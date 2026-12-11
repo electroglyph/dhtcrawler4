@@ -97,10 +97,14 @@ where
 
 /// The search document for a row.
 pub fn index_doc(row: &IndexRow) -> IndexDoc {
+    into_index_doc(row.clone())
+}
+
+fn into_index_doc(row: IndexRow) -> IndexDoc {
     IndexDoc {
         id: row.id,
-        name: row.name.clone(),
-        files: row.files_text.clone(),
+        name: row.name,
+        files: row.files_text,
         size: row.total_size,
         created: row.first_seen_at.timestamp(),
         seen: row.seen_count,
@@ -111,13 +115,13 @@ pub fn index_doc(row: &IndexRow) -> IndexDoc {
 /// Applies rows and commits; returns (upserts, deletes).
 fn apply_rows(
     writer: &mut IndexWriterHandle,
-    rows: &[IndexRow],
+    rows: Vec<IndexRow>,
     commit_to: i64,
 ) -> Result<(u64, u64), SearchError> {
     let (mut upserts, mut deletes) = (0u64, 0u64);
     for row in rows {
         if row.visible {
-            writer.upsert(&index_doc(row))?;
+            writer.upsert(&into_index_doc(row))?;
             upserts = upserts.saturating_add(1);
         } else {
             writer.delete(row.id)?;
@@ -160,7 +164,7 @@ impl Projector {
             .take()
             .ok_or_else(|| IndexError::Task("the index writer was lost".into()))?;
         let (writer, result) = tokio::task::spawn_blocking(move || {
-            let result = apply_rows(&mut writer, &rows, commit_to);
+            let result = apply_rows(&mut writer, rows, commit_to);
             (writer, result)
         })
         .await
@@ -200,23 +204,37 @@ async fn drain<F: ChangeFeed>(
         if cancel.is_cancelled() {
             return Err(IndexError::Cancelled);
         }
-        let rows = feed.changes_since(proj.checkpoint, mark, batch).await?;
-        pages = pages.saturating_add(1);
-        let drained = rows.is_empty();
-        let commit_to = match rows.last() {
-            None => mark,
-            Some(last) if last.change_seq > proj.checkpoint => last.change_seq,
-            Some(last) => {
+        let mut buffered = Vec::new();
+        let mut bytes = 0usize;
+        let mut cursor = proj.checkpoint;
+        // A large page stands alone. Small pages share a commit during catch-up.
+        for _ in 0..4 {
+            if cancel.is_cancelled() {
+                return Err(IndexError::Cancelled);
+            }
+            let page = feed.changes_since(cursor, mark, batch).await?;
+            pages += 1;
+            let Some(last) = page.last() else {
+                cursor = mark;
+                break;
+            };
+            if last.change_seq <= cursor || last.change_seq > mark {
                 return Err(IndexError::FeedOrder {
-                    checkpoint: proj.checkpoint,
+                    checkpoint: cursor,
                     got: last.change_seq,
                 });
             }
-        };
-        proj.apply(rows, commit_to).await?;
-        if drained {
-            break;
+            cursor = last.change_seq;
+            bytes += page
+                .iter()
+                .map(|r| r.files_text.len() + r.name.len() + std::mem::size_of::<IndexRow>())
+                .sum::<usize>();
+            buffered.extend(page);
+            if cursor == mark || bytes >= 4 * 1024 * 1024 {
+                break;
+            }
         }
+        proj.apply(buffered, cursor).await?;
     }
     Ok(pages)
 }

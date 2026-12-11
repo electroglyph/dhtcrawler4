@@ -103,7 +103,7 @@ RETURNING p.dht_key";
 
 const CLAIM_SQL: &str = "\
 UPDATE pending p
-   SET lease_until = now() + make_interval(secs => $2)
+   SET claim_token = pg_current_xact_id()::text::bigint, lease_until = now() + make_interval(secs => $2)
  WHERE p.dht_key IN (
        SELECT q.dht_key FROM pending q
         WHERE NOT q.gave_up
@@ -112,7 +112,7 @@ UPDATE pending p
         ORDER BY q.attempts ASC, q.seeders_est DESC NULLS LAST, q.next_attempt_at
         LIMIT $1
           FOR UPDATE SKIP LOCKED)
-RETURNING p.dht_key, p.attempts, p.seen_count, p.seeders_est";
+RETURNING p.claim_token, p.dht_key, p.attempts, p.seen_count, p.seeders_est";
 
 /// Live-first half of the step-2 claim: identical to [`CLAIM_SQL`] plus
 /// `seeders_est > 0` (`Some(0)` is measured dead, NULL is unscraped —
@@ -120,7 +120,7 @@ RETURNING p.dht_key, p.attempts, p.seen_count, p.seeders_est";
 /// (repro-proven, no migration).
 const CLAIM_LIVE_SQL: &str = "\
 UPDATE pending p
-   SET lease_until = now() + make_interval(secs => $2)
+   SET claim_token = pg_current_xact_id()::text::bigint, lease_until = now() + make_interval(secs => $2)
  WHERE p.dht_key IN (
        SELECT q.dht_key FROM pending q
         WHERE NOT q.gave_up
@@ -130,7 +130,7 @@ UPDATE pending p
         ORDER BY q.attempts ASC, q.seeders_est DESC NULLS LAST, q.next_attempt_at
         LIMIT $1
           FOR UPDATE SKIP LOCKED)
-RETURNING p.dht_key, p.attempts, p.seen_count, p.seeders_est";
+RETURNING p.claim_token, p.dht_key, p.attempts, p.seen_count, p.seeders_est";
 
 /// Extends a lease that has not expired; never shortens it.
 const RENEW_SQL: &str = "\
@@ -138,7 +138,7 @@ UPDATE pending
    SET lease_until = greatest(lease_until, now() + make_interval(secs => $2))
  WHERE dht_key = $1
    AND NOT gave_up
-   AND lease_until > now()";
+   AND lease_until > now() AND ($3::bigint IS NULL OR claim_token=$3)";
 
 const FAIL_SQL: &str = "\
 UPDATE pending
@@ -227,9 +227,9 @@ updated AS (
      SET last_scraped_at = now()
     FROM picked
    WHERE t.id = picked.id
-  RETURNING t.id, t.dht_key, t.seeders_est, t.scrape_failures, t.last_seen_at, t.change_seq
+  RETURNING t.id, t.dht_key, t.seeders_est, t.scrape_failures, t.last_seen_at, t.change_seq, t.last_scraped_at
 )
-SELECT u.id, u.dht_key, u.seeders_est, u.scrape_failures, u.last_seen_at, u.change_seq
+SELECT u.id, u.dht_key, u.seeders_est, u.scrape_failures, u.last_seen_at, u.change_seq, u.last_scraped_at
   FROM updated u JOIN picked p ON p.id = u.id
  ORDER BY p.old_scraped ASC NULLS FIRST, p.id";
 
@@ -239,7 +239,7 @@ SELECT u.id, u.dht_key, u.seeders_est, u.scrape_failures, u.last_seen_at, u.chan
 /// stats on a dead row.
 const RECORD_SCRAPE_SQL: &str = "\
 UPDATE torrents
-   SET seeders_est = $2, scrape_failures = $3, last_scraped_at = now()
+   SET seeders_measured_at = now(), seeders_est = $2, scrape_failures = $3, last_scraped_at = now()
  WHERE id = $1 AND deleted_at IS NULL";
 
 /// Batched stats-only scrape write (win 7): one statement for a whole
@@ -247,7 +247,7 @@ UPDATE torrents
 /// bump, no `files` touch, and tombstoned rows left alone.
 const RECORD_SCRAPES_SQL: &str = "\
 UPDATE torrents AS t
-   SET seeders_est = i.est, scrape_failures = i.failures, last_scraped_at = now()
+   SET seeders_measured_at = now(), seeders_est = i.est, scrape_failures = i.failures, last_scraped_at = now()
   FROM unnest($1::bigint[], $2::integer[], $3::integer[]) AS i(id, est, failures)
  WHERE t.id = i.id AND t.deleted_at IS NULL";
 
@@ -258,10 +258,10 @@ UPDATE torrents AS t
 const TOMBSTONE_DEAD_SQL: &str = "\
 UPDATE torrents
    SET name = '', files = '[]'::jsonb, files_truncated = false,
-       seeders_est = NULL, scrape_failures = 0, last_scraped_at = NULL,
+       seeders_measured_at = NULL, seeders_est = NULL, scrape_failures = 0, last_scraped_at = NULL,
        deleted_at = coalesce(deleted_at, now()),
        change_seq = nextval('change_seq')
- WHERE id = $1 AND deleted_at IS NULL AND last_seen_at = $2 AND change_seq = $3";
+ WHERE id = $1 AND deleted_at IS NULL AND last_seen_at = $2 AND change_seq = $3 AND ($4::timestamptz IS NULL OR last_scraped_at = $4)";
 
 /// Deletes tombstones older than the grace, biggest first, so each sweep
 /// frees the most disk (win 5). Returns the number removed. The grace lets
@@ -310,6 +310,42 @@ ON CONFLICT (key) DO UPDATE
        sightings = 0";
 
 impl Store {
+    /// Restrict worker outcomes to the claims dispensed to this batch.
+    pub fn with_claims(&self, items: &[PendingItem]) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            claims: Some(std::sync::Arc::new(
+                items.iter().map(|i| (i.dht_key, i.claim_token)).collect(),
+            )),
+        }
+    }
+
+    async fn lock_claims(&self, conn: &mut PgConnection, keys: &[DhtKey]) -> Result<()> {
+        let Some(claims) = &self.claims else {
+            return Ok(());
+        };
+        let raw: Vec<_> = keys.iter().map(|k| k.as_bytes().as_slice()).collect();
+        let tokens: Vec<_> = keys
+            .iter()
+            .map(|k| claims.get(k).copied().ok_or(StoreError::LostClaim))
+            .collect::<Result<_>>()?;
+        let found = sqlx::query(
+            "SELECT p.dht_key FROM pending p
+             JOIN unnest($1::bytea[], $2::bigint[]) c(k, token)
+               ON p.dht_key = c.k AND p.claim_token = c.token
+             WHERE NOT p.gave_up AND p.lease_until > clock_timestamp()
+             ORDER BY p.dht_key FOR UPDATE OF p",
+        )
+        .bind(raw)
+        .bind(tokens)
+        .fetch_all(conn)
+        .await?;
+        if found.len() != keys.len() {
+            return Err(StoreError::LostClaim);
+        }
+        Ok(())
+    }
+
     /// Records one batch of sightings in one transaction.
     ///
     /// * Keys of stored torrents get `seen_count += sightings` and
@@ -350,14 +386,11 @@ impl Store {
         }
         // Read before the transaction starts, so the change lock is never held
         // while the queue is counted.
-        let gate = if self
-            .pending_depth_reaches(max_pending.saturating_mul(2))
-            .await?
-        {
+        let hard_cap = max_pending.saturating_mul(2);
+        let depth = self.pending_depth_up_to(hard_cap).await?;
+        let gate = if depth >= hard_cap {
             QueueGate::Closed
-        } else if merged.values().all(|(_, priority)| *priority) {
-            QueueGate::Open
-        } else if self.pending_depth_reaches(max_pending).await? {
+        } else if depth >= max_pending {
             QueueGate::PriorityOnly
         } else {
             QueueGate::Open
@@ -424,6 +457,7 @@ impl Store {
             let seen: i64 = get(row, "seen_count")?;
             let est: Option<i32> = get(row, "seeders_est")?;
             items.push(PendingItem {
+                claim_token: get(row, "claim_token")?,
                 dht_key: crate::types::dht_key_col(row, "dht_key")?,
                 attempts: u32::try_from(attempts)
                     .map_err(|_| StoreError::Corrupt(format!("attempts {attempts}")))?,
@@ -443,17 +477,48 @@ impl Store {
     /// Returns false when the key is not queued, has given up, or its lease
     /// has already expired (another worker may have claimed it since).
     ///
-    /// Leases carry no owner, so a worker whose lease expired and was claimed
-    /// again extends the new holder's lease. That is harmless: both fetch the
-    /// same key, and [`Store::complete`] is idempotent.
+    /// Worker handles from [`Store::with_claims`] also check ownership.
     pub async fn renew(&self, key: &DhtKey, lease: Duration) -> Result<bool> {
         let n = sqlx::query(RENEW_SQL)
             .bind(key.as_bytes().as_slice())
             .bind(secs(lease))
+            .bind(
+                self.claims
+                    .as_ref()
+                    .map(|claims| claims.get(key).copied().ok_or(StoreError::LostClaim))
+                    .transpose()?,
+            )
             .execute(&self.pool)
             .await?
             .rows_affected();
         Ok(n > 0)
+    }
+
+    pub async fn renew_batch(&self, keys: &[DhtKey], lease: Duration) -> Result<usize> {
+        let mut raw = Vec::with_capacity(keys.len());
+        let mut tokens = Vec::with_capacity(keys.len());
+        for key in keys {
+            raw.push(key.as_bytes().as_slice());
+            tokens.push(
+                self.claims
+                    .as_ref()
+                    .map(|claims| claims.get(key).copied().ok_or(StoreError::LostClaim))
+                    .transpose()?,
+            );
+        }
+        let n = sqlx::query(
+            "UPDATE pending p
+             SET lease_until = greatest(p.lease_until, now() + make_interval(secs => $3))
+             FROM unnest($1::bytea[], $2::bigint[]) c(k, token)
+             WHERE p.dht_key = c.k AND NOT p.gave_up AND p.lease_until > now()
+               AND (c.token IS NULL OR p.claim_token = c.token)",
+        )
+        .bind(raw)
+        .bind(tokens)
+        .bind(secs(lease))
+        .execute(&self.pool)
+        .await?;
+        Ok(n.rows_affected() as usize)
     }
 
     /// Rows in `pending`, including keys that gave up: exact up to
@@ -479,13 +544,18 @@ impl Store {
 
     /// Whether [`Store::pending_depth`] is at least `max_pending`, without
     /// counting rows that cannot change the answer.
+    #[cfg(test)]
     pub(crate) async fn pending_depth_reaches(&self, max_pending: i64) -> Result<bool> {
+        Ok(self.pending_depth_up_to(max_pending).await? >= max_pending)
+    }
+
+    async fn pending_depth_up_to(&self, max_pending: i64) -> Result<i64> {
         if max_pending <= 0 {
-            return Ok(true);
+            return Ok(0);
         }
         let estimate = estimated_rows(&self.pool, CountedTable::Pending).await?;
         if estimate > EXACT_COUNT_THRESHOLD {
-            return Ok(estimate >= max_pending);
+            return Ok(estimate);
         }
         // The estimate is small (possibly stale after a bulk load without
         // ANALYZE), so count exactly instead of trusting it: a stale-small
@@ -496,7 +566,7 @@ impl Store {
             .bind(max_pending)
             .fetch_one(&self.pool)
             .await?;
-        Ok(n >= max_pending)
+        Ok(n)
     }
 
     /// Stores a fetched torrent and removes its queue row, in one transaction.
@@ -540,6 +610,7 @@ impl Store {
         }
         lock_keys(&mut tx, &lock_set).await?;
 
+        self.lock_claims(&mut tx, std::slice::from_ref(key)).await?;
         let pending = sqlx::query(
             "DELETE FROM pending WHERE dht_key = $1 RETURNING seen_count, discovered_at",
         )
@@ -662,6 +733,7 @@ impl Store {
     /// already gave up (a second failure changes nothing and counts nothing).
     pub async fn fail(&self, key: &DhtKey) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        self.lock_claims(&mut tx, std::slice::from_ref(key)).await?;
         let gave_up: Option<bool> = sqlx::query_scalar(FAIL_SQL)
             .bind(key.as_bytes().as_slice())
             .bind(secs(FAIL_BASE_BACKOFF))
@@ -682,6 +754,7 @@ impl Store {
     /// the key already gave up (a second call changes nothing).
     pub async fn give_up(&self, key: &DhtKey) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        self.lock_claims(&mut tx, std::slice::from_ref(key)).await?;
         let found: Option<bool> = sqlx::query_scalar(GIVE_UP_SQL)
             .bind(key.as_bytes().as_slice())
             .fetch_optional(&mut *tx)
@@ -769,6 +842,10 @@ impl Store {
             lock_keys(&mut tx, &lock_set).await?;
         }
 
+        if self.claims.is_some() {
+            let keys: Vec<_> = items.iter().map(|(key, _)| *key).collect();
+            self.lock_claims(&mut tx, &keys).await?;
+        }
         let mut ids = Vec::with_capacity(prepared.len());
         let mut counted = 0i64;
         for p in &prepared {
@@ -903,6 +980,7 @@ impl Store {
         distinct.dedup();
         let raw: Vec<&[u8]> = distinct.iter().map(|k| k.as_bytes().as_slice()).collect();
         let mut tx = self.pool.begin().await?;
+        self.lock_claims(&mut tx, &distinct).await?;
         let rows = sqlx::query(FAIL_BATCH_SQL)
             .bind(&raw)
             .bind(secs(FAIL_BASE_BACKOFF))
@@ -932,6 +1010,7 @@ impl Store {
         distinct.dedup();
         let raw: Vec<&[u8]> = distinct.iter().map(|k| k.as_bytes().as_slice()).collect();
         let mut tx = self.pool.begin().await?;
+        self.lock_claims(&mut tx, &distinct).await?;
         let rows = sqlx::query(GIVE_UP_BATCH_SQL)
             .bind(&raw)
             .fetch_all(&mut *tx)
@@ -1018,6 +1097,48 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Apply measurements only while the matching claim and liveness snapshot are current.
+    pub async fn record_claimed_scrapes(&self, rows: &[(ScrapeItem, u32, u32)]) -> Result<u64> {
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut estimates = Vec::with_capacity(rows.len());
+        let mut failures = Vec::with_capacity(rows.len());
+        let mut claims = Vec::with_capacity(rows.len());
+        let mut seen = Vec::with_capacity(rows.len());
+        let mut versions = Vec::with_capacity(rows.len());
+        for (item, est, fail) in rows {
+            ids.push(item.id);
+            estimates.push(
+                i32::try_from(*est)
+                    .map_err(|_| StoreError::Invalid("estimate exceeds i32".into()))?,
+            );
+            failures.push(
+                i32::try_from(*fail)
+                    .map_err(|_| StoreError::Invalid("failure count exceeds i32".into()))?,
+            );
+            claims.push(item.claimed_at);
+            seen.push(item.last_seen_at);
+            versions.push(item.change_seq);
+        }
+        let n = sqlx::query(
+            "UPDATE torrents t
+             SET seeders_measured_at = now(), last_scraped_at = now(),
+                 seeders_est = i.est, scrape_failures = i.fail
+             FROM unnest($1::bigint[], $2::integer[], $3::integer[], $4::timestamptz[],
+                         $5::timestamptz[], $6::bigint[]) i(id, est, fail, claimed, seen, version)
+             WHERE t.id = i.id AND t.deleted_at IS NULL AND t.last_scraped_at = i.claimed
+               AND t.last_seen_at = i.seen AND t.change_seq = i.version",
+        )
+        .bind(ids)
+        .bind(estimates)
+        .bind(failures)
+        .bind(claims)
+        .bind(seen)
+        .bind(versions)
+        .execute(&self.pool)
+        .await?;
+        Ok(n.rows_affected())
+    }
+
     /// Records a whole scrape batch in one statement (win 7, bep33.md §12):
     /// same stats-only column set as [`Store::record_scrape`], so a batch
     /// of any size moves no feed position. Returns the rows written (one
@@ -1075,6 +1196,27 @@ impl Store {
         old_last_seen_at: chrono::DateTime<chrono::Utc>,
         old_change_seq: i64,
     ) -> Result<bool> {
+        self.tombstone_snapshot(id, old_last_seen_at, old_change_seq, None)
+            .await
+    }
+
+    pub async fn tombstone_claim(&self, item: &ScrapeItem) -> Result<bool> {
+        self.tombstone_snapshot(
+            item.id,
+            item.last_seen_at,
+            item.change_seq,
+            Some(item.claimed_at),
+        )
+        .await
+    }
+
+    async fn tombstone_snapshot(
+        &self,
+        id: i64,
+        old_last_seen_at: chrono::DateTime<chrono::Utc>,
+        old_change_seq: i64,
+        claimed: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         lock_change_shared(&mut tx).await?;
         let row: Option<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
@@ -1105,6 +1247,7 @@ impl Store {
             .bind(id)
             .bind(old_last_seen_at)
             .bind(old_change_seq)
+            .bind(claimed)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -1288,7 +1431,7 @@ impl Store {
         }
         let raw: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes().as_slice()).collect();
         let res = sqlx::query(
-            "UPDATE torrents SET last_scraped_at = now(), scrape_failures = 0 \
+            "UPDATE torrents SET last_seen_at = clock_timestamp(), last_scraped_at = now(), scrape_failures = 0 \
              WHERE deleted_at IS NULL \
                AND (dht_key = ANY($1::bytea[]) OR info_hash_v1 = ANY($1::bytea[]) \
                     OR substring(info_hash_v2 FROM 1 FOR 20) = ANY($1::bytea[]))",

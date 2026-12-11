@@ -79,6 +79,42 @@ pub(crate) fn sha256_hash(info: &[u8]) -> InfoHashV2 {
     InfoHashV2(Sha256::digest(info).into())
 }
 
+/// Immutable peer bytes and their verified digests.
+pub struct VerifiedInfo {
+    bytes: Vec<u8>,
+    sha1: DhtKey,
+    sha256: Option<InfoHashV2>,
+}
+
+impl VerifiedInfo {
+    pub fn new(key: &DhtKey, bytes: Vec<u8>) -> Option<Self> {
+        let sha1 = sha1_key(&bytes);
+        let sha256 = if sha1 == *key {
+            None
+        } else {
+            let hash = sha256_hash(&bytes);
+            if hash.truncated() != *key {
+                return None;
+            }
+            Some(hash)
+        };
+        Some(Self {
+            bytes,
+            sha1,
+            sha256,
+        })
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    pub fn parse(&self) -> Result<TorrentMeta, ParseError> {
+        let root = dc4_bencode::decode(&self.bytes, &dc4_bencode::Limits::METADATA)?;
+        parse::parse_with_digests(&self.bytes, &root, &mut |_| {}, Some(self))
+    }
+}
+
 /// The searchable description of a torrent, taken from its info dictionary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrentMeta {

@@ -49,6 +49,14 @@ pub trait Backend: Clone + Send + Sync + 'static {
         ids: &[i64],
     ) -> impl Future<Output = Result<Vec<TorrentRecord>, BackendError>> + Send;
 
+    /// Listing fields for search results. Implementations can omit file previews.
+    fn search_summaries(
+        &self,
+        ids: &[i64],
+    ) -> impl Future<Output = Result<Vec<TorrentRecord>, BackendError>> + Send {
+        self.get_many(ids)
+    }
+
     /// Totals for the home page.
     fn public_stats(&self) -> impl Future<Output = Result<PublicStats, BackendError>> + Send;
 
@@ -63,6 +71,10 @@ impl Backend for Store {
 
     async fn get_many(&self, ids: &[i64]) -> Result<Vec<TorrentRecord>, BackendError> {
         Ok(Store::get_many(self, ids).await?)
+    }
+
+    async fn search_summaries(&self, ids: &[i64]) -> Result<Vec<TorrentRecord>, BackendError> {
+        Ok(Store::search_summaries(self, ids).await?)
     }
 
     async fn public_stats(&self) -> Result<PublicStats, BackendError> {

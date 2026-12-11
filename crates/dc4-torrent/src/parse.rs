@@ -81,6 +81,15 @@ pub(crate) fn parse_decoded(
     root: &Value<'_>,
     visit: &mut dyn FnMut(&str),
 ) -> Result<TorrentMeta, ParseError> {
+    parse_with_digests(info, root, visit, None)
+}
+
+pub(super) fn parse_with_digests(
+    info: &[u8],
+    root: &Value<'_>,
+    visit: &mut dyn FnMut(&str),
+    verified: Option<&super::VerifiedInfo>,
+) -> Result<TorrentMeta, ParseError> {
     let dict = root.as_dict().ok_or(ParseError::NotADict)?;
 
     let is_v1 = matches!(dict.get(b"pieces"), Some(Value::Bytes(b)) if b.len() % 20 == 0);
@@ -121,8 +130,12 @@ pub(crate) fn parse_decoded(
     let files_truncated = files.listable > MAX_FILES_STORED;
     Ok(TorrentMeta {
         name,
-        info_hash_v1: is_v1.then(|| sha1_key(info)),
-        info_hash_v2: tree.is_some().then(|| sha256_hash(info)),
+        info_hash_v1: is_v1.then(|| verified.map(|v| v.sha1).unwrap_or_else(|| sha1_key(info))),
+        info_hash_v2: tree.is_some().then(|| {
+            verified
+                .and_then(|v| v.sha256)
+                .unwrap_or_else(|| sha256_hash(info))
+        }),
         total_size: files.total_size,
         file_count: files.file_count,
         // Ascending order, the same as sorting everything and truncating.

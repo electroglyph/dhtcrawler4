@@ -280,14 +280,14 @@ checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
 
 [[package]]
 name = "dc4-bencode"
-version = "0.1.0"
+version = "0.8.2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "dc4-core"
-version = "0.1.0"
+version = "0.8.2"
 dependencies = [
  "data-encoding",
  "hex",
@@ -295,11 +295,12 @@ dependencies = [
  "serde",
  "thiserror",
  "unicode-normalization",
+ "unicode-script",
 ]
 
 [[package]]
 name = "dc4-dht"
-version = "0.1.0"
+version = "0.8.2"
 dependencies = [
  "crc32c",
  "dc4-bencode",
@@ -321,14 +322,13 @@ dependencies = [
 
 [[package]]
 name = "dc4-peer"
-version = "0.1.0"
+version = "0.8.2"
 dependencies = [
  "bytes",
  "dc4-bencode",
  "dc4-core",
+ "dc4-torrent",
  "rand",
- "sha1",
- "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -336,9 +336,10 @@ dependencies = [
 
 [[package]]
 name = "dc4-search"
-version = "0.1.0"
+version = "0.8.2"
 dependencies = [
  "dc4-core",
+ "metrics",
  "serde",
  "serde_json",
  "tantivy",
@@ -346,12 +347,11 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
- "unicode-script",
 ]
 
 [[package]]
 name = "dc4-torrent"
-version = "0.1.0"
+version = "0.8.2"
 dependencies = [
  "dc4-bencode",
  "dc4-core",
@@ -783,6 +783,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.24.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -906,6 +916,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
 name = "powerfmt"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -987,6 +1003,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
+]
+
+[[package]]
+name = "rapidhash"
+version = "4.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]

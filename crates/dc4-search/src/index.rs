@@ -26,11 +26,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tantivy::collector::sort_key::NaturalComparator;
-use tantivy::collector::{Count, SegmentSortKeyComputer, SortKeyComputer, TopDocs};
+use tantivy::collector::{Collector, Count, SegmentSortKeyComputer, SortKeyComputer, TopDocs};
 use tantivy::columnar::Column;
 use tantivy::directory::MmapDirectory;
 use tantivy::index::SegmentId;
@@ -53,7 +53,8 @@ use crate::safe_seek::SafeSeekQuery;
 use crate::tokenizer::{CJK1_TOKENIZER_NAME, Cjk1Tokenizer, Dc4Tokenizer, TOKENIZER_NAME};
 
 /// Maximum bytes of concatenated file paths indexed per document.
-pub const FILES_TEXT_MAX_BYTES: usize = 64 * 1024;
+// 2,000 stored paths of 4,096 Unicode scalars, their UTF-8 bytes and separators.
+pub const FILES_TEXT_MAX_BYTES: usize = 2000 * (4096 * 4 + 1);
 /// Maximum number of searches running at once in [`SearchIndex::search_async`].
 pub const MAX_CONCURRENT_SEARCHES: usize = 16;
 /// Default time limit for one search.
@@ -369,6 +370,10 @@ impl SearchIndex {
     /// Tantivy lock error while another writer, in any process, is open.
     pub fn writer(&self, heap_bytes: usize) -> Result<IndexWriterHandle> {
         let writer = self.index.writer::<TantivyDocument>(heap_bytes)?;
+        let mut policy = tantivy::merge_policy::LogMergePolicy::default();
+        // Reclaim levels with a majority of deleted postings even if they contain few segments.
+        policy.set_del_docs_ratio_before_merge(0.5);
+        writer.set_merge_policy(Box::new(policy));
         let checkpoint = self.checkpoint()?;
         Ok(IndexWriterHandle {
             writer,
@@ -456,6 +461,23 @@ impl SearchIndex {
         q: &SearchQuery,
         parsed: &ParsedQuery,
     ) -> Result<(SearchResults, IndexStamp)> {
+        self.search_before(q, parsed, None)
+    }
+
+    fn search_before(
+        &self,
+        q: &SearchQuery,
+        parsed: &ParsedQuery,
+        deadline: Option<Instant>,
+    ) -> Result<(SearchResults, IndexStamp)> {
+        let check_deadline = || {
+            if deadline.is_some_and(|t| Instant::now() >= t) {
+                Err(SearchError::Timeout)
+            } else {
+                Ok(())
+            }
+        };
+        check_deadline()?;
         let offset = q.offset()?;
         let searcher = self.reader.searcher();
         let stamp = searcher.generation().segments().clone();
@@ -463,7 +485,25 @@ impl SearchIndex {
         let per_page = usize::try_from(q.per_page).unwrap_or(usize::MAX);
         let top = TopDocs::for_doc_range(offset..offset.saturating_add(per_page))
             .order_by(RankKeyComputer { sort: q.sort });
-        let (total, top) = searcher.search(&query, &(Count, top))?;
+        let collector = (Count, top);
+        let (total, top) = if deadline.is_some() {
+            use tantivy::query::EnableScoring;
+            let scoring = if collector.requires_scoring() {
+                EnableScoring::enabled_from_searcher(&searcher)
+            } else {
+                EnableScoring::disabled_from_searcher(&searcher)
+            };
+            let weight = query.weight(scoring)?;
+            collector.check_schema(searcher.schema())?;
+            let mut fruits = Vec::with_capacity(searcher.segment_readers().len());
+            for (ord, segment) in searcher.segment_readers().iter().enumerate() {
+                check_deadline()?;
+                fruits.push(collector.collect_segment(weight.as_ref(), ord as u32, segment)?);
+            }
+            collector.merge_fruits(fruits)?
+        } else {
+            searcher.search(&query, &collector)?
+        };
         let hits = top
             .into_iter()
             .map(|(key, _addr)| Hit {
@@ -489,24 +529,8 @@ impl SearchIndex {
         q: SearchQuery,
         timeout: Duration,
     ) -> Result<(SearchResults, IndexStamp)> {
-        let this = Arc::clone(self);
-        let permits = Arc::clone(&self.permits);
-        let run = async move {
-            let permit = permits
-                .acquire_owned()
-                .await
-                .map_err(|e| SearchError::Task(e.to_string()))?;
-            // The permit moves into the task, so a search that outlives its
-            // timeout still counts against the limit until it finishes.
-            let task = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                this.search(&q)
-            });
-            task.await.map_err(|e| SearchError::Task(e.to_string()))?
-        };
-        tokio::time::timeout(timeout, run)
-            .await
-            .map_err(|_| SearchError::Timeout)?
+        let parsed = parse_query(&q.text)?;
+        self.search_parsed_async(q, parsed, timeout).await
     }
 
     /// Runs [`search_parsed`](Self::search_parsed) on the blocking pool with
@@ -517,6 +541,8 @@ impl SearchIndex {
         parsed: ParsedQuery,
         timeout: Duration,
     ) -> Result<(SearchResults, IndexStamp)> {
+        let started = Instant::now();
+        let deadline = started.checked_add(timeout);
         let this = Arc::clone(self);
         let permits = Arc::clone(&self.permits);
         let run = async move {
@@ -528,7 +554,15 @@ impl SearchIndex {
             // timeout still counts against the limit until it finishes.
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                this.search_parsed(&q, &parsed)
+                let executing = Instant::now();
+                metrics::histogram!("dc4_search_queue_seconds")
+                    .record(executing.duration_since(started));
+                let result = this.search_before(&q, &parsed, deadline);
+                metrics::histogram!("dc4_search_execution_seconds").record(executing.elapsed());
+                if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                    metrics::counter!("dc4_search_workers_past_deadline_total").increment(1);
+                }
+                result
             });
             task.await.map_err(|e| SearchError::Task(e.to_string()))?
         };
@@ -827,15 +861,14 @@ impl std::fmt::Debug for IndexWriterHandle {
 }
 
 impl IndexWriterHandle {
-    /// Replaces any document with the same id by `doc`. Both free-text
-    /// fields are truncated to [`FILES_TEXT_MAX_BYTES`]: stored rows are
+    /// Replaces any document with the same id by `doc`. Stored rows are
     /// already smaller (the store validates names and file lists on write),
     /// so the cut only ever bites on out-of-band documents, which must not
     /// be able to pin tokenizer and indexing work.
     pub fn upsert(&mut self, doc: &IndexDoc) -> Result<()> {
         let f = self.fields;
         self.writer.delete_term(Term::from_field_i64(f.id, doc.id));
-        let name = truncate_on_char_boundary(&doc.name, FILES_TEXT_MAX_BYTES);
+        let name = truncate_on_char_boundary(&doc.name, 64 * 1024);
         let files = truncate_on_char_boundary(&doc.files, FILES_TEXT_MAX_BYTES);
         let mut d = TantivyDocument::new();
         d.add_i64(f.id, doc.id);

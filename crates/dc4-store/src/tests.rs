@@ -2926,3 +2926,56 @@ async fn complete_batch_revives_tombstoned_rows_like_complete(pool: PgPool) {
     );
     assert_eq!((&b.2, &b.3, b.4, b.5, b.6), (&q.2, &q.3, q.4, q.5, q.6));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn stale_claim_cannot_change_successor(pool: PgPool) {
+    let store = Store::from_pool(pool.clone());
+    let k = key(1);
+    let lease = Duration::from_secs(120);
+    store.observe(&[obs(k, 1)], NO_LIMIT).await.unwrap();
+    let a = store.with_claims(&store.claim(1, lease).await.unwrap());
+    sqlx::query("UPDATE pending SET lease_until=now()-interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let b = store.with_claims(&store.claim(1, lease).await.unwrap());
+    assert!(!a.renew(&k, lease).await.unwrap());
+    assert!(matches!(a.fail(&k).await, Err(StoreError::LostClaim)));
+    assert!(matches!(
+        a.give_up_batch(&[k]).await,
+        Err(StoreError::LostClaim)
+    ));
+    assert!(matches!(
+        a.complete_batch(&[(k, torrent(k, "late"))]).await,
+        Err(StoreError::LostClaim)
+    ));
+    assert!(b.renew(&k, lease).await.unwrap());
+    b.complete(&k, &torrent(k, "current")).await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn scrape_claim_and_announcement_do_not_refresh_measurement(pool: PgPool) {
+    let store = Store::from_pool(pool.clone());
+    let k = key(1);
+    let id = store.complete(&k, &torrent(k, "fixture")).await.unwrap();
+    store.record_scrape(id, Some(77), 2).await.unwrap();
+    sqlx::query("UPDATE torrents SET last_scraped_at=now()-interval '60 days',seeders_measured_at=now()-interval '60 days'").execute(&pool).await.unwrap();
+    let age = Duration::from_secs(604800);
+    let claim = store.claim_scrape_due(1, age, age).await.unwrap().remove(0);
+    let before = store.search_summaries(&[id]).await.unwrap().remove(0);
+    assert!(before.last_scraped_at.unwrap() < chrono::Utc::now() - chrono::Duration::days(59));
+    store.refresh_scraped(&[k]).await.unwrap();
+    assert_eq!(
+        store
+            .record_claimed_scrapes(&[(claim.clone(), 0, 3)])
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(!store.tombstone_claim(&claim).await.unwrap());
+    let after = store.search_summaries(&[id]).await.unwrap().remove(0);
+    assert_eq!(after.seeders_est, Some(77));
+    assert_eq!(before.last_scraped_at, after.last_scraped_at);
+    assert!(after.files.is_empty());
+    assert!(after.files_truncated);
+}

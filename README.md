@@ -15,7 +15,7 @@ dhtcrawler4 is a fork of [dhtcrawler3](https://github.com/poonasor/dhtcrawler3) 
 
 
 - **Removed content moderation:** report form, CSRF, `dc4-policy` crate, blocked-terms list, denylist/block pages, report/denylist tables, policy fuzz target.
-- **Added seeder scrapes (BEP 33):** the crawler now asks peers how many seeders each torrent has on its own bandwidth budget, shows seeder counts in search with `sort=seeders`, drops dead torrents, and remembers removed keys for 14→56→90 days.
+- **Added seeder scrapes (BEP 33):** the crawler now asks peers how many seeders each torrent has on its own bandwidth budget, shows fresh seeder counts in search with `sort=seeders` (each page is selected by sightings and then ranked by seeders), drops dead torrents, and remembers removed keys for 14→56→90 days.
 - **Server-sized crawl throughput:** a single claimer bulk-claims 512 keys per scan and feeds 8-key batches to the workers over a bounded channel (one queue scan per 512 keys instead of one per worker), each batch recorded in a single database transaction (falling back to one key at a time when a batch is rejected), with tighter fetch timeouts, a bigger scrape budget, 256 sampler workers, and a larger database connection pool plus gauges to watch it.
 - **Live keys claim first:** the claimer leases keys with a positive seeder estimate before fresh unscraped ones, so live retries jump the queue; `dc4_claimed_total{live="true"|"false"}` shows the mix.
 - **Fetch effort follows the estimate:** dhtcrawler3 spent 8 dials and one lookup on every key; now dead or unscraped keys get 3 dials and one lookup, 1–4 seeders keep 8 dials, 5+ get a second lookup; per-bucket `dc4_fetch_total{est}` / `dc4_fetch_dials_total{est}` prove the pay.

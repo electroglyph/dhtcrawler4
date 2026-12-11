@@ -784,11 +784,12 @@ fn hostile_queries_search_cleanly() {
 }
 
 #[test]
-fn files_text_is_truncated() {
-    let mut files = "é".repeat(FILES_TEXT_MAX_BYTES / 2);
+fn valid_paths_past_64k_are_searchable() {
+    let mut files = "a".repeat(700) + "\n";
+    files = files.repeat(110);
     files.push_str(" needle");
     let index = index_with(&[doc(1, "x", &files)]);
-    assert!(ids(&index, "needle ").is_empty());
+    assert_eq!(ids(&index, "needle "), [1]);
     assert_eq!(truncate_on_char_boundary("aé", 2), "a");
     assert_eq!(truncate_on_char_boundary("aé", 3), "aé");
 }

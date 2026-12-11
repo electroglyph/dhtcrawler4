@@ -14,6 +14,9 @@ use dc4_store::{
 
 /// What the crawl role needs from the database (the `dc4_crawler` user).
 pub trait CrawlStore: Clone + Send + Sync + 'static {
+    fn with_claims(&self, _items: &[PendingItem]) -> Self {
+        self.clone()
+    }
     /// See [`Store::observe`].
     fn observe(
         &self,
@@ -34,6 +37,20 @@ pub trait CrawlStore: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<PendingItem>>> + Send;
     /// See [`Store::renew`].
     fn renew(&self, key: &DhtKey, lease: Duration) -> impl Future<Output = Result<bool>> + Send;
+    /// Renew a worker batch and return the number of still-owned leases.
+    fn renew_batch(
+        &self,
+        keys: &[DhtKey],
+        lease: Duration,
+    ) -> impl Future<Output = Result<usize>> + Send {
+        async move {
+            let mut renewed = 0;
+            for key in keys {
+                renewed += usize::from(self.renew(key, lease).await?);
+            }
+            Ok(renewed)
+        }
+    }
     /// See [`Store::complete`].
     fn complete(&self, key: &DhtKey, t: &NewTorrent) -> impl Future<Output = Result<i64>> + Send;
     /// See [`Store::fail`].
@@ -49,6 +66,18 @@ pub trait CrawlStore: Clone + Send + Sync + 'static {
         live_interval: Duration,
         unknown_interval: Duration,
     ) -> impl Future<Output = Result<Vec<ScrapeItem>>> + Send;
+    fn record_claimed_scrapes(
+        &self,
+        rows: &[(ScrapeItem, u32, u32)],
+    ) -> impl Future<Output = Result<u64>> + Send {
+        async move {
+            let records: Vec<_> = rows.iter().map(|(i, e, f)| (i.id, Some(*e), *f)).collect();
+            self.record_scrapes(&records).await
+        }
+    }
+    fn tombstone_claim(&self, item: &ScrapeItem) -> impl Future<Output = Result<bool>> + Send {
+        self.tombstone_dead(item.id, item.last_seen_at, item.change_seq)
+    }
     /// See [`Store::record_scrape`].
     fn record_scrape(
         &self,
@@ -141,6 +170,20 @@ pub trait CrawlStore: Clone + Send + Sync + 'static {
 }
 
 impl CrawlStore for Store {
+    async fn renew_batch(&self, keys: &[DhtKey], lease: Duration) -> Result<usize> {
+        Store::renew_batch(self, keys, lease).await
+    }
+
+    async fn record_claimed_scrapes(&self, rows: &[(ScrapeItem, u32, u32)]) -> Result<u64> {
+        Store::record_claimed_scrapes(self, rows).await
+    }
+    async fn tombstone_claim(&self, item: &ScrapeItem) -> Result<bool> {
+        Store::tombstone_claim(self, item).await
+    }
+
+    fn with_claims(&self, items: &[PendingItem]) -> Self {
+        Store::with_claims(self, items)
+    }
     fn observe(
         &self,
         batch: &[Observation],
