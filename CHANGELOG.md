@@ -7,7 +7,7 @@ Forked from upstream at `3350799` (2026-09-17, merge of Rust rewrite).
 - Monitor available disk space and run bounded cleanup below a configurable 8 GiB threshold by default. The Compose deployment includes the disk sampler.
 - Keep catalog records visible until a low-space purge commits. Rank older torrents by repeated qualified zero observations and recheck each candidate. Positive signals from aliases veto deletion.
 - Record purge events transactionally with catalog deletes and bound delete-feed pruning. Reject index checkpoints older than retained delete history and allow a clean catalog rebuild.
-- Stop the old crawler before applying migration 14. Start the updated indexer before resuming crawling.
+- Stop the old crawler before applying migration 14. Start the updated indexer and sampler before resuming crawling. [Upgrade instructions](README.md#upgrade-from-08x-to-09-docker)
 
 ## 0.8.2
 

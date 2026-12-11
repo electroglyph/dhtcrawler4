@@ -2,9 +2,9 @@
 
 The server checks how many bytes are free on the filesystems that actually hold PostgreSQL data, PostgreSQL WAL, and the Tantivy search index. In active mode, when free disk space drops below the configured threshold, it automatically purges older torrents with the strongest evidence of zero seeders first. It stops issuing purge batches when free space reaches the recovery threshold or the filesystem falls below the reserve needed to write safely. Swarm checks keep running during normal operation so eligible torrents already have recent evidence when free space gets low. Search stays available through cleanup and recovery.
 
-This plan is based on the 0.8.2 checkout at `74ae59d`. Thresholds and performance targets below are proposed starting points for validation. Deployment-specific sizing needs a baseline of filesystem capacity, write growth, and index merge peaks.
+The design and task list reflect the 0.8.2 checkout at `74ae59d`. The [implementation notes](#09-implementation-and-validation) summarize what shipped and what remains unverified. For installation, configuration, and upgrade instructions, see the [operator guide](README.md#low-disk-space-cleanup).
 
-## What 0.8.2 does today
+## 0.8.2 baseline
 
 | Finding | Repository evidence and implication |
 | --- | --- |
@@ -181,6 +181,6 @@ Update the workspace version in `Cargo.toml` and affected package entries in `Ca
 
 - Migration 14 places bounded evidence fields, a due-time index, and a partial ranking index on `torrents`. Existing rows become due through the index. The crawler reuses its claim timestamp as a fencing token and uses a separate indexed time for retry and wakeup scheduling. The catalog and evidence update under the same row lock. This implementation avoids a second row per torrent and a separate backfill process.
 - The sampler observes available bytes. On the bundled topology the PostgreSQL data and WAL share one volume. Native or custom deployments with separate WAL must pass its path to the sampler. Index-only relief is limited to reclaiming retired generations. The purge controller spends at most one bounded transaction per reading and has a durable row cap. The automatic path leaves active segments to Tantivy's regular merges, suppressing new merges below the index reserve.
-- Active mode is intended for the bundled single-crawler deployment. The PostgreSQL advisory lock serializes cleanup and a leadership change invalidates old evidence. Pending seed announcements are shared with the purge task in the same crawler process. A distributed pending-event fence across crawl replicas remains unverified.
+- Active mode is intended for the bundled single-crawler deployment. The PostgreSQL advisory lock serializes cleanup and a leadership change invalidates old evidence. Pending seed announcements are shared with the purge task in the same crawler process. A distributed pending-event fence across crawl replicas is outside the shipped implementation. Use observe or off mode for deployments with multiple crawl replicas.
 - A disposable 30,000-row PostgreSQL fixture with 1,500 qualifying rows used the partial ranking index for a 100-row selection with no sort. The run reported 50 shared buffer hits and 0.102 ms execution time. This checks the selection shape and says little about sustained ingest, WAL peaks, or merge workspace on the production host.
 - Workspace tests, least-privilege roles, a sampler CLI check against filesystem statistics, and the database-to-index-to-web purge scenario ran locally. A full Compose bootstrap and sustained cleanup-throughput benchmark on the target host remain unverified. The default 3 GiB emergency reserve remains a starting value for that benchmark.

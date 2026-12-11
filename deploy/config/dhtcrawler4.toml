@@ -68,14 +68,12 @@ max_metadata_bytes = 8388608
 max_inflight_metadata_bytes = 1073741824
 # Keys waiting for metadata. Above this, only sampled and announced keys are queued.
 max_pending = 2000000
-# BEP 33 seeder scrapes: dedicated workers re-poll stored torrents for their
-# current seeder count and tombstone dead swarms. Defaults keep up with ~100k
-# torrents; without the node-list cache a million torrents need a higher
-# scrape_packets_per_sec (see the sizing note in docs, bep33.md §6).
+# Dedicated BEP 33 workers collect seeder estimates and liveness evidence.
+# The storage controller uses this evidence to select low-space purge candidates.
 scrape_workers = 1
-# Minimum age of an estimate before a row is re-scraped (7 days).
+# Re-check interval after a positive seeder measurement (7 days).
 scrape_interval_secs = 604800
-# Rows claimed per scrape round.
+# Upper bound on rows claimed per scrape round, also capped by scrape_concurrency.
 scrape_batch = 64
 # Legacy setting accepted for older configuration files.
 max_scrape_failures = 2
@@ -122,16 +120,15 @@ tracker_timeout_secs = 3
 # Base admission cooldown of a removed key, in days; repeats escalate
 # 14 -> 56 -> 90 days (the cap is not a knob).
 removal_cooldown_days = 14
-# Grace before a tombstoned row is hard-purged, in hours.
+# Grace before a legacy tombstoned row is hard-purged, in hours.
 tombstone_purge_hours = 1
 # Age before a gave-up queue row is hard-purged, in hours. Gave-up rows count
 # against max_pending without ever becoming claimable again, so this must stay
 # short enough that corpses leave faster than failures arrive.
 gave_up_purge_hours = 0
-# Interval of the tombstone-purge sweep, in seconds.
+# Interval for legacy tombstones, gave-up queue rows, and removal-history maintenance.
 scrape_sweep_secs = 600
-# Re-scrape interval of rows whose swarm is still unknown (30 days): unknown
-# rows are retried independently of the ordinary healthy-swarm interval.
+# Re-check interval after an inconclusive observation (6 hours).
 scrape_unknown_interval_secs = 21600
 # LRU size of the node-list cache reused as scrape start set; 0 disables.
 scrape_node_cache_keys = 4096
@@ -174,9 +171,13 @@ level = "info"
 
 
 [storage]
+# active applies cleanup and intake limits, observe previews, off disables the controller.
 mode = "active"
+# Free space on the PostgreSQL data filesystem, measured in GiB.
 min_free_gib = 8
+# Stop purging at min_free_gib plus this margin.
 recovery_margin_gib = 2
+# Pause intake and purges below this free-space reserve on any monitored mount.
 reserve_gib = 3
 healthy_poll_secs = 300
 low_poll_secs = 60

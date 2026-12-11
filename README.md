@@ -4,47 +4,34 @@ A **BitTorrent DHT search engine**, written in Rust.
 
 It joins Mainline DHT as a well-behaved node (BEP 5/32/42/43/51), discovers torrents with `sample_infohashes`, fetches metadata directly from peers (BEP 9/10, v1/v2/hybrid) with infohash verification, stores it in PostgreSQL, and serves multilingual search (embedded Tantivy, no JavaScript).
 
-dhtcrawler4 is a fork of [dhtcrawler3](https://github.com/poonasor/dhtcrawler3) (itself a Rust rewrite of Kevin Lynx's 2013 Erlang dhtcrawler2, not a port). See [CHANGELOG.md](CHANGELOG.md) for the full fork diff.
+dhtcrawler4 forks [dhtcrawler3](https://github.com/poonasor/dhtcrawler3), a
+Rust rewrite of Kevin Lynx's dhtcrawler2.
 
-- [Running a server on Ubuntu without Docker](#running-a-server-on-ubuntu-without-docker)
-- [Running a server on Ubuntu](#running-a-server-on-ubuntu)
+- [Docker Compose on Ubuntu](#running-a-server-on-ubuntu)
+- [Native install on Ubuntu](#running-a-server-on-ubuntu-without-docker)
 - [Updating the running server](#updating-the-running-server)
+- [Low disk space cleanup](#low-disk-space-cleanup)
 - [Troubleshooting](#troubleshooting)
 
-## What changed since the dhtcrawler3 fork
+## Highlights
 
+- BEP 33 seeder estimates in search. The seeder sort ranks within each page.
+- Concurrent DHT identities, batched metadata writes, and optional UDP
+  tracker lookups.
+- Automatic [low disk space cleanup](#low-disk-space-cleanup) for older
+  torrents with repeated evidence of zero seeders.
+- A JavaScript-free search UI and a JSON search API with a shared cache.
 
-- **Removed content moderation:** report form, CSRF, `dc4-policy` crate, blocked-terms list, denylist/block pages, report/denylist tables, policy fuzz target.
-- **Added seeder scrapes (BEP 33):** the crawler now asks peers how many seeders each torrent has on its own bandwidth budget, shows fresh seeder counts in search with `sort=seeders` (each page is selected by sightings and then ranked by seeders), drops dead torrents, and remembers removed keys for 14→56→90 days.
-- **Server-sized crawl throughput:** a single claimer bulk-claims 512 keys per scan and feeds 8-key batches to the workers over a bounded channel (one queue scan per 512 keys instead of one per worker), each batch recorded in a single database transaction (falling back to one key at a time when a batch is rejected), with tighter fetch timeouts, a bigger scrape budget, 256 sampler workers, and a larger database connection pool plus gauges to watch it.
-- **Live keys claim first:** the claimer leases keys with a positive seeder estimate before fresh unscraped ones, so live retries jump the queue; `dc4_claimed_total{live="true"|"false"}` shows the mix.
-- **Fetch effort follows the estimate:** dhtcrawler3 spent 8 dials and one lookup on every key; now dead or unscraped keys get 3 dials and one lookup, 1–4 seeders keep 8 dials, 5+ get a second lookup; per-bucket `dc4_fetch_total{est}` / `dc4_fetch_dials_total{est}` prove the pay.
-- **Dedicated fetch budget:** dhtcrawler3 ran fetch traversals on the 100/s scrape bucket; this fork gives them their own 6000/s bucket and leaves scrapes the uncontended 100/s. New `dc4_lookup_duration_seconds{kind}` histogram; dhtcrawler3's single `throttled` drop label is split per site (update dashboards matching the old label).
-- **Retry hints:** peers found during a lookup are remembered (8 per key) so the retry dials known-good peers first instead of re-traversing; `dc4_hint_added/used_total` and `dc4_hint_age_seconds` show whether hints pay.
-- **Live-neighborhood sampling:** dhtcrawler3 sampled only by walking the routing-table frontier; now 25% of sampler picks query a known-live address directly; dead addresses evict after 3 failures. Kill with `DC4_CRAWL__SAMPLER_LIVE_SHARE: "0"`.
-- **Multi-identity operation:** dhtcrawler3 runs a single node ID; `crawl.identities` (1–8, default 3) runs several at once, each on its own UDP port (`dht_port + i`); lookups go out through the closest identity and fan out when it finds nothing. Default is 3 (ports 6881-6883).
-- **UDP tracker hybrid:** dhtcrawler3 is DHT-only; this fork also scrapes every claimed key at 1 random UDP tracker, and announces keys with seeders at 2 with a one-shot `started`; dead trackers mean DHT-only, nothing breaks. On by default; `tracker_enabled=false` turns it off. Announces expose our IP per hash to tracker operators, same exposure class as DHT participation.
-- **Store durability:** deleted torrents stay reported-as-deleted so slow indexers still converge, database permissions repair themselves on migrate, refetched torrents come back to life with their liveness data intact, and counters can't overflow.
-- **Cookie theme switch, still no JavaScript:** header dark/light toggle via `POST /theme` (`theme` cookie, dark default). Removed `/.well-known/security.txt` and the `web.base_url` setting (old configs must drop that key).
-- **Hardened DHT / parsing / fetch:** stricter peer identity and routing-table rules, IPv6 rate limits, memory-safe parsing of torrent files, and deadline + retry handling for metadata fetch.
-- **Fixed search / store / web:** bounded search-prefix work, correct pagination, queue and admission fixes that fail safe instead of stalling, crashed workers stop the role instead of being silently swallowed, shutdowns always finish instead of hanging, stricter config checks, secret redaction, least-privilege database users.
-- **Added search query cache:** `GET /search` and `GET /api/v1/search` share a server-side cache of raw index results keyed by `(text, sort, page, per_page)` (`web.search_cache_size = 100`, `web.search_cache_ttl_secs = 900`; either zero disables). Only non-empty successes are stored, entries expire on a fixed TTL, evict least-recently-used past capacity, and clear on any index commit; concurrent identical misses share one index search.
-- **Perf + tests:** ~35 alloc/scan eliminations, `cargo fmt`, opt-in live-network tests, BEP 33 vectors, live-Postgres batch-equivalence tests, updated e2e coverage.
+The fork removed the upstream reporting and moderation tools. See the
+[changelog](CHANGELOG.md) for release history.
 
 ## Running a server on Ubuntu without Docker
 
-Docker is not required. The binary is an ordinary Linux executable; without
-Docker you provide PostgreSQL, the config, and three systemd units yourself.
-This is more hands-on than the Compose path below (an afternoon rather than
-an hour, and unattended reboots need the ordering below to be right), but
-nothing here is exotic if you know Postgres and systemd. Everything assumes a
-fresh Ubuntu 24.04 machine with a public IPv4 address (IPv6 optional) and a
-DNS name pointing at it.
-
-Sizing is the same as the Docker path: at least 4 GiB RAM, tens of GiB of
-disk to start (100+ GiB comfortable — the database and index grow with the
-corpus), and UDP 6881-6883 reachable from the internet (default
-`crawl.identities = 3`, one port per identity).
+The native setup assumes Ubuntu 24.04 with a public IPv4 address. Install
+PostgreSQL and run the crawler, indexer, and web roles as systemd services.
+Add the [native sampler](#native-sampler) for automatic cleanup. Plan for
+database and index growth, and allow inbound UDP 6881–6883 for the default
+three DHT identities.
 
 ### 1. Service user and directories
 
@@ -72,7 +59,7 @@ sudo chown dhtcrawler4:dhtcrawler4 /etc/dhtcrawler4/secrets/*
 sudo chmod 0600 /etc/dhtcrawler4/secrets/*
 ```
 
-Back up this directory. Losing the passwords means losing the database.
+Keep a secure copy of the passwords for restoring service credentials.
 
 ### 2. PostgreSQL 18
 
@@ -177,6 +164,11 @@ sudo -u dhtcrawler4 env \
   dhtcrawler4 --config /etc/dhtcrawler4/dhtcrawler4.toml migrate
 ```
 
+For automatic cleanup on a native install, also configure the
+[storage sampler](#native-sampler). Without a sampler, the crawler can
+serve the catalog and collect liveness evidence while automatic purges
+remain suspended.
+
 ### 6. systemd units
 
 Three role services plus the migration as a oneshot. The units mirror the
@@ -267,10 +259,12 @@ confirm it connected.
 
 ### 7. Firewall, TLS, and everything after
 
-From here the Docker path below applies unchanged: same firewall rules (step 4
-there), same host Caddy setup for HTTPS (step 6 there), same expectations
-while the index fills (step 7), and the same no-access-log rule for whatever
-terminates HTTP. Day-to-day differences:
+See the [firewall rules](#3-open-the-firewall) and
+[initial crawl expectations](#6-initial-crawl-and-indexing) below.
+To use [Caddy for HTTPS](#5-https-via-caddy-optional), set the native web
+unit's `DC4_WEB__LISTEN` to `127.0.0.1:8080` and remove
+`AmbientCapabilities=CAP_NET_BIND_SERVICE`. Set HSTS and proxy trust in
+the web unit's environment, using `127.0.0.1` as the trusted proxy.
 
 ```sh
 journalctl -u dhtcrawler4-crawl -f          # JSON logs; queries never logged
@@ -286,7 +280,9 @@ systemctl restart dhtcrawler4-web
   `index --rebuild` as the service user with the indexer's env, then start
   it again.
 - **Upgrade:** `git pull`, rebuild, `install` the binary, run the migrate
-  unit (`systemctl start dhtcrawler4-migrate`), restart the three roles.
+  unit (`systemctl start dhtcrawler4-migrate`), restart the roles and any
+  configured sampler. For the first 0.9 upgrade, follow the
+  [migration 14 startup order](#upgrade-from-08x-to-09-docker).
 - **Back up:** `sudo -u postgres pg_dump dc4` (peer auth, no password
   needed) plus `/etc/dhtcrawler4/secrets/`. `/var/lib/dhtcrawler4/index`
   and DHT state are disposable — the index rebuilds from the database.
@@ -296,7 +292,7 @@ systemctl restart dhtcrawler4-web
 The fastest deployment is Docker Compose on Ubuntu 24.04: PostgreSQL plus
 three `dhtcrawler4` roles (crawl, index, web) on isolated networks. The site
 serves plain HTTP on localhost `127.0.0.1:8080` by default; put Caddy on the
-host for public HTTPS (step 6). Everything below assumes a fresh Ubuntu 24.04
+host for public HTTPS (step 5). Everything below assumes a fresh Ubuntu 24.04
 machine with a public IPv4 address (IPv6 optional but recommended) and a DNS
 name pointing at it, e.g. `search.example.org`.
 
@@ -352,31 +348,14 @@ cd dhtcrawler4
 This writes five random 40-character passwords to `deploy/secrets/` (one for
 the Postgres superuser, one for each of the `dc4_owner`, `dc4_crawler`,
 `dc4_indexer`, `dc4_web` roles). The directory is mode 0700 and ignored by
-git. Re-running the script is safe: existing files are kept. Back this
-directory up — losing the passwords means losing the database.
+git. Re-running the script preserves existing files. Keep a secure copy
+of the credentials with your recovery materials.
 
-### 3. Enable HSTS (only with HTTPS)
+### 3. Open the firewall
 
-Skip this step for the default plain-HTTP setup. If you terminate TLS in
-front of the site yourself, set:
-
-```yaml
-DC4_WEB__HSTS: "true"                             # HTTPS only
-```
-
-`hsts` makes the site send `Strict-Transport-Security`, so only enable it
-once HTTPS actually works — over plaintext it does nothing at best, and at
-worst tells browsers to refuse the site. Everything else already has sane
-defaults: the web UI serves localhost `127.0.0.1:8080` (plain HTTP), PostgreSQL
-has no published port at all, and each role connects with its own
-least-privilege database user (table privileges are granted by the
-migrations, which run as `dc4_owner`).
-
-### 4. Open the firewall
-
-Plain `iptables` (nft backend) is present on minimal images; ufw usually is
-not. Run these in order — SSH first, default-deny last, or you lock yourself
-out:
+Inspect the existing IPv4 firewall with
+`sudo iptables -L INPUT -n --line-numbers`. On a fresh chain, apply these
+rules in order so SSH remains reachable before setting the default policy.
 
 ```sh
 sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
@@ -388,11 +367,8 @@ sudo iptables -A INPUT -p udp --dport 6881:6883 -j ACCEPT  # DHT (one port per i
 sudo iptables -P INPUT DROP
 ```
 
-`-A` appends. If the chain already contains a `REJECT` (Oracle base images
-ship one, and a second run of the block above adds one), new `ACCEPT`s land
-*after* it and never match (`0 packets` on the new rules, LE later fails with
-`Error getting validation data`). Inspect first and insert before the `REJECT`
-instead:
+`-A` appends. If the chain already ends in a catch-all reject rule, insert
+the needed allows before it. For example, with the reject at line 5:
 
 ```sh
 sudo iptables -L INPUT -n --line-numbers -v
@@ -421,7 +397,7 @@ stay open. Everything else stays closed.
 (Docker forwards published ports through its own chains, so the rules above
 guard the host's own ports; container traffic is unaffected.)
 
-### 5. Start everything
+### 4. Start everything
 
 ```sh
 cd deploy
@@ -431,7 +407,8 @@ docker compose up -d --build
 Startup order is enforced with health gates: `db` (Postgres 18 initialises
 the data directory, creates the `dc4` database and the four roles via
 `postgres/init/10-roles.sh`) → `migrate` (applies the SQL migrations in
-`crates/dc4-store`) → `crawl`, `index`, `web`. The crawl role publishes
+`crates/dc4-store`) → `crawl`, `index`, `web`. The storage sampler starts
+after PostgreSQL is healthy. The crawl role publishes
 UDP 6881-6883 (one per identity, default 3); the web role publishes
 localhost `127.0.0.1:8080` (put Caddy in front for public 80/443).
 
@@ -440,8 +417,8 @@ Check it came up:
 ```sh
 docker compose ps
 docker compose logs --tail=30 migrate   # should end with success, then exit
-curl -s http://127.0.0.1/healthz        # the HTTP stack answers
-curl -s http://127.0.0.1/ | head -c 300
+curl -s http://127.0.0.1:8080/healthz        # the HTTP stack answers
+curl -s http://127.0.0.1:8080/ | head -c 300
 ```
 
 `/healthz` means "the process answers HTTP". `/readyz` additionally means
@@ -450,32 +427,13 @@ role serves it on its metrics port 9100 (reachable only inside the backend
 network). The compose healthchecks use exactly these (crawl/index poll the
 metrics `/readyz`, web polls `/healthz`).
 
-### 6. HTTPS via Caddy (optional)
+### 5. HTTPS via Caddy (optional)
 
-The default web publish is already localhost-only (`127.0.0.1:8080`), so
-Caddy on the host can take public 80/443 without touching Compose ports.
-Keep host tuning out of the tracked `docker-compose.yml` so `git pull`
-stays clean — put HSTS and proxy trust in the untracked
-`deploy/docker-compose.override.yml` (created in the update section):
+Caddy listens on public ports 80 and 443 and forwards requests to the
+Compose web service on `127.0.0.1:8080`. Run the commands below from the
+repository root.
 
-```yaml
-# deploy/docker-compose.override.yml — ports are already localhost-only by
-# default; this only adds HSTS + proxy trust for public HTTPS
-services:
-  web:
-    environment:
-      DC4_WEB__HSTS: "true"   # HTTPS only, after curl below passes
-      DC4_WEB__TRUSTED_PROXIES: "127.0.0.1, 172.30.80.0/24"
-```
-
-```sh
-cd deploy
-docker compose up -d
-sudo ss -tlnp | grep -E ':80|:443|:8080'   # want: caddy on *:80,*:443, docker-proxy on 127.0.0.1:8080
-```
-
-Then install Caddy on the host (not in Compose, so certificate state
-survives container rebuilds):
+Install Caddy on the host:
 
 ```sh
 sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https
@@ -507,53 +465,41 @@ ports 80/443), so there is no unit to write — just enable it:
 
 ```sh
 sudo systemctl enable --now caddy
+sudo systemctl reload caddy
 systemctl status caddy --no-pager
 journalctl -u caddy --since '5 min ago' --no-pager   # expect "certificate obtained successfully"
 ```
 
-Caddy fetches the certificate automatically on first start, provided DNS
-already points at the host and ports 80/443 are open (step 4). If it fails,
-the journal shows the ACME error: `Error getting validation data` on
-`http-01`/`tls-alpn-01` means Let's Encrypt cannot reach Caddy — re-check
-`iptables -L INPUT -n --line-numbers -v` order (step 4), `ss -tlnp` (Caddy on
-`*:80,*:443`), and the cloud security list. DNS propagation alone shows a
-different error. Fix the cause and `sudo systemctl reload caddy` (or `restart`
-if reload fails). Certificate files and ACME state live in `/var/lib/caddy` on
-the host (no container to wipe them); include that directory in backups
-alongside the database.
+Point DNS at the server and allow inbound TCP 80 and 443 before requesting
+certificates. Check HTTPS and the HTTP redirect before enabling HSTS.
 
-Verify end to end, then turn on HSTS. Behind host Caddy the proxy reaches the
-container via localhost, so extend the trusted proxy set in the same
-`override.yml` (base file only trusts the Docker frontend subnet) and set HSTS
-there too — never edit tracked files for machine tuning:
+```sh
+curl -fsSI https://your.domain
+curl -sI http://your.domain/
+```
+
+If certificate issuance fails, check the Caddy journal, DNS, and both the
+host and cloud firewall rules. Once HTTPS works, set HSTS and proxy trust in
+the web service's Compose override.
 
 ```yaml
-# deploy/docker-compose.override.yml, service `web`, alongside the ports above
+# deploy/docker-compose.override.yml
 services:
   web:
     environment:
       DC4_WEB__TRUSTED_PROXIES: "127.0.0.1, 172.30.80.0/24"
-      DC4_WEB__HSTS: "true"   # HTTPS only, after curl below passes
+      DC4_WEB__HSTS: "true"
 ```
 
 ```sh
-cd deploy
-docker compose up -d   # no rebuild: env/ports only
-curl -sI https://your.domain | head -5      # HTTP/2 200, no Server header
-curl -s http://your.domain/ -o /dev/null -w '%{redirect_url}\n'   # → https://
-curl -sI https://your.domain | grep -i strict  # HSTS present after web recreates
+(cd deploy && docker compose up -d web)
+curl -fsSI https://your.domain | grep -i strict-transport-security
 ```
 
-Minimal images lack `dig`/`host`; DNS can be checked with
-`python3 -c "import socket; print(socket.gethostbyname('your.domain'))"` on
-both the build box and the host.
+Caddy stores its certificate and ACME state in `/var/lib/caddy`. After
+editing the Caddyfile, validate it and reload Caddy.
 
-Future config changes: edit `/etc/caddy/Caddyfile`, re-run `caddy validate`
-as above, then `sudo systemctl reload caddy` (zero-downtime; `restart` only
-if reload fails). Browse to `https://your.domain` — the home page shows zero
-torrents at first. That is normal (next step).
-
-### 7. What happens next (be patient)
+### 6. Initial crawl and indexing
 
 1. The crawl role bootstraps into Mainline DHT from the seed nodes in
    `[crawl].bootstrap`, then discovers infohashes with `sample_infohashes`.
@@ -574,7 +520,7 @@ workers) is sized for a server; lower it in
 one" (`TokenBucket::new`), strangling that path to 1 pkt/s — rollback is
 revert + rebuild, never `"0"`.
 
-### 8. Day-to-day operation
+### 7. Day-to-day operation
 
 ```sh
 cd deploy
@@ -604,17 +550,22 @@ docker compose ps                     # includes healthcheck status
   `check-config`.
 - **Rebuild the search index from scratch:** stop the index role first, then
   `docker compose run --rm index index --rebuild`.
-- **Upgrade:** [Standard update](#standard-update-docker) (`git pull` with
-  local edits parked, then `up -d --build`). Migrations run
-  automatically on every start via the `migrate` service; the Tantivy index
-  on its volume survives restarts and is rebuilt only when you ask.
-- **Back up:** the `pgdata` volume (the database) and `deploy/secrets/`
-  (the passwords). The `index` and `state` volumes are disposable — the
-  index rebuilds from the database and DHT state re-bootstraps.
+- **Upgrade:** Follow the [0.9 migration order](#upgrade-from-08x-to-09-docker)
+  when upgrading from 0.8.x. For routine rebuilds, use the
+  [standard update](#standard-update-docker). The Tantivy index survives
+  restarts on its volume.
+- **Back up:** see [Database backups](#database-backups) for the PostgreSQL
+  dump and deployment credentials. The index can rebuild from the database,
+  and the crawler can bootstrap its DHT state again.
 - **Stop everything:** `docker compose down`. Volumes survive; add `-v` only
   if you mean to wipe the database and index.
 
 #### Multiple crawl replicas on one IP
+
+Set `DC4_STORAGE__MODE=observe` or `off` on all replicas. Active cleanup
+assumes a single crawler process because pending seeder announcements are
+shared within that process.
+
 
 - One replica per `r`: 8 replicas with distinct `dht_port` 6881-6888, distinct
   `state_dir`, `bep42_r` 0-7 (`DC4_CRAWL__BEP42_R`), same bootstrap, IP and DB.
@@ -653,11 +604,6 @@ docker compose ps                     # includes healthcheck status
   the port count (no separate `dht_port_count` knob): the derived range must
   fit in 16 bits and not overlap the metrics/web sockets.
 
-### Without Docker
-
-See [Running a server on Ubuntu without Docker](#running-a-server-on-ubuntu-without-docker)
-above for the full bare-metal setup.
-
 ## Updating the running server
 
 Code changes (and the TOML baked into the image) take effect on a rebuild.
@@ -669,22 +615,46 @@ directory holding `docker-compose.yml`. The build context (`..`) and the
 `./secrets` mounts only resolve from there, so `cd ~/dhtcrawler4/deploy`
 first and stay there.
 
+### Upgrade from 0.8.x to 0.9 (Docker)
+
+After pulling the 0.9 source and reapplying any local configuration changes,
+run from `deploy/`. Build first so a build failure leaves the current services
+running. Stop the old crawler before applying migration 14, then start the
+updated indexer and sampler before resuming crawling.
+
+```sh
+docker compose build
+docker compose stop crawl index
+docker compose up -d --no-build index storage-sampler
+docker compose ps -a migrate index storage-sampler
+docker compose logs --tail=30 migrate index storage-sampler
+```
+
+Once migration has exited successfully, the indexer is healthy, and the
+sampler is running, start the remaining roles and check the web endpoint.
+
+```sh
+docker compose up -d --no-build crawl web
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+On a native upgrade, stop the old crawler and indexer, apply the migration
+as the database owner using the 0.9 binary, then start the updated indexer
+and any configured sampler before starting the crawler.
+
 ### Standard update (Docker)
 
 ```sh
 cd ~/dhtcrawler4
-git stash push -- deploy/config/dhtcrawler4.toml deploy/docker-compose.yml 2>/dev/null || true  # park local edits, if any
-git pull
-git stash pop 2>/dev/null || true   # re-apply them; on conflict see below
+git pull --ff-only
 cd deploy
-df -h / | tail -1              # the build needs several GB free
+df -h /
 docker compose up -d --build
-docker image prune -f          # drop the superseded image
-docker builder prune -a -f     # drop the superseded build cache (without -a this reclaims ~0)
 ```
 
 What happens, in order: the image rebuilds from the new tree; `migrate`
-runs (a no-op when the schema is current); `crawl`, `index` and `web`
+runs (a no-op when the schema is current); `storage-sampler` starts after
+PostgreSQL is healthy. `crawl`, `index` and `web`
 recreate behind the same dependency gates as first install (each waits for
 `migrate`, then starts together).
 `pgdata`, `state` and `index` volumes survive — only containers restart, so
@@ -694,7 +664,7 @@ the web UI is down for seconds. Then verify:
 docker compose ps                             # all healthy, migrate exited 0
 docker compose logs --tail=5 migrate          # migrations applied (quiet when none pending)
 docker compose logs --tail=20 crawl web
-curl -s http://127.0.0.1/healthz
+curl -s http://127.0.0.1:8080/healthz
 ```
 
 If crawl is still `(unhealthy)` after ~10 minutes, or its logs repeat
@@ -711,27 +681,11 @@ Rules of thumb for what needs a rebuild:
 - **Only secrets rotated** → replace the files in `deploy/secrets/` and
   `up -d` (containers read them at startup).
 
-If `git stash pop` reports a conflict (upstream touched the same lines you
-edited — e.g. a release that changes the same TOML defaults you tuned),
-don't force it: save your values first, then re-apply them by hand onto the
-new files:
-
-```sh
-git diff -- deploy/config/dhtcrawler4.toml deploy/docker-compose.yml > ~/tuning-backup.patch
-git checkout -- deploy/config/dhtcrawler4.toml deploy/docker-compose.yml
-git stash drop              # drop the conflicted stash; your values are in the patch
-git pull
-```
-
-Then open `~/tuning-backup.patch`, and for each key you changed set your
-value in the new file (take upstream's value where you never meant to
-differ). Validate with `docker compose run --rm crawl check-config` before
-`up -d --build`.
-
-To stop this happening at all, keep machine-specific tuning out of tracked
-files: put it in the untracked `deploy/docker-compose.override.yml`, which
-Compose merges automatically and git ignores. Every TOML key has a
-`DC4_<SECTION>__<KEY>` equivalent, so tuning never needs a TOML edit:
+Keep machine-specific settings in `deploy/docker-compose.override.yml`,
+which Compose loads automatically and Git ignores. If you already have
+local edits to tracked deployment files, save them before pulling and
+move the settings you still need into the override. Config keys use the
+environment form `DC4_<SECTION>__<KEY>`.
 
 ```yaml
 # deploy/docker-compose.override.yml — your server's tuning, never committed
@@ -742,41 +696,29 @@ services:
       DC4_CRAWL__MAX_PACKETS_PER_SEC: "3000"
 ```
 
-With tuning there, `deploy/config/dhtcrawler4.toml` and
-`deploy/docker-compose.yml` stay pristine and `git pull` just works.
+### Database backups
 
-### Before you upgrade: back up
-
-Migrations run forward only — there is no downgrade path for the schema.
-If a release ever misbehaves, rolling the *code* back is easy but the
-*database* stays migrated, so snapshot first when the CHANGELOG mentions
-migrations:
+Migrations are forward-only. A logical PostgreSQL backup can run while
+services are online and can stream to another machine. Run this example
+on the machine that will store the backup, adjusting the SSH host and
+checkout path.
 
 ```sh
-cd ~/dhtcrawler4/deploy
-docker compose stop crawl index web   # quiesce writers; db keeps running
-docker run --rm -v dhtcrawler4_pgdata:/data -v "$PWD":/backup ubuntu \
-  tar czf /backup/pgdata-backup.tar.gz -C /data .
-docker compose start crawl index web
+umask 077
+ssh -T ubuntu@server 'sh -s' > dc4.dump <<'REMOTE'
+cd ~/dhtcrawler4/deploy || exit 1
+docker compose exec -T db sh -c '
+  PGPASSWORD=$(cat /run/secrets/pg_superuser_password) \
+    exec pg_dump -h 127.0.0.1 -U postgres -Fc dc4
+'
+REMOTE
 ```
 
-(The volume is named `<project>_<name>`; confirm with
-`docker volume ls | grep pgdata`.) Copy the tarball and `deploy/secrets/`
-off the host. To restore: `down`, fresh `pgdata` volume, extract the
-tarball into it, `up -d --build`.
-
-Reclaim build disk now and then: `docker builder prune -a -f` drops the
-superseded build cache (gigabytes per rebuild; without `-a` only dangling
-records go, which reclaims ~0) and
-`docker image prune -f` drops the superseded images (never prune volumes
-unless you mean to wipe the database and index — that flag is `-v`, keep
-it away from routine cleanup). For hands-free cleanup, run the prune weekly
-from cron (as a user in the `docker` group, or root's crontab):
-
-```sh
-# weekly sunday 04:00: prune unused build cache and images
-0 4 * * 0 docker builder prune -a -f && docker image prune -f
-```
+After a successful dump, use `pg_restore --list dc4.dump` to check that
+the archive's table of contents is readable. Keep a secure copy of
+`deploy/secrets/` separately. For recovery, initialize
+the database roles on a fresh PostgreSQL instance, restore into an empty
+database, and rebuild the search index.
 
 ## Troubleshooting
 
@@ -837,7 +779,7 @@ How to read the output:
 - **A role unhealthy?** `docker compose ps` names it;
   `docker compose logs --tail=30 <role>` (JSON lines, query text never
   logged) usually names the cause: DB unreachable, bad TOML key, port
-  already bound. `curl -s http://127.0.0.1/healthz` checks the web role
+  already bound. `curl -s http://127.0.0.1:8080/healthz` checks the web role
   from the host.
 - **Crawl logs full of `pool timed out`?** The DB cannot serve the pool:
   `dc4_db_pool_idle` pinned at zero confirms it, and the snippet's log
@@ -852,14 +794,12 @@ How to read the output:
   near their caps means the crawl budget outgrew the machine (lower
   `fetch_workers`/`max_connections` or grow the host); idle hardware with
   the pool pinned at zero is a slow query, not a small machine.
-- **Disk filling up?** `docker system df` first: gigabytes of reclaimable
-  build cache is normal after repeated `--build` updates — `docker
-  builder prune -a -f` drops it (without `-a` only dangling records go,
-  which reclaims ~0). Otherwise `pgdata` is the big volume by
-  design (millions of queued keys plus WAL churn). Cross-check `du`
-  against the SQL `db_size`: a large gap is WAL piled up or dead tuples,
-  not data — look at `pg_wal` inside the volume and `n_dead_tup` in
-  `pg_stat_user_tables`, then run `CHECKPOINT` to let recycled WAL go.
+- **Disk filling up?** Use `df -h` for filesystem free space and
+  `docker system df` for image and build-cache usage. Check the
+  [storage metrics](#low-disk-space-cleanup) and sampler logs to see which
+  mount is low and whether cleanup is active. Compare the PostgreSQL data
+  directory with `pg_database_size` and inspect `pg_wal` separately if
+  PostgreSQL accounts for most of the usage.
 - **Nothing indexed after a night?** Compare `discovered` vs `fetched`
   vs `fetch_failed` in `stats_daily`, then `dc4_fetch_total`:
   `no_peers` dominating means lookups find nobody holding the keys
@@ -905,22 +845,78 @@ How to read the output:
   joined against `dc4_fetch_total` reveal the `key_deadline`-hit share
   (dropped keys record nothing). Tracker-sourced peers show as dials with no matching DHT lookup: `dc4_tracker_announces_total{outcome="ok"}` climbing with `dc4_tracker_peers_total` means the hybrid is paying; `no_live` means every server is dead (fetch stays DHT-only, safe). Kill instantly with `DC4_CRAWL__TRACKER_ENABLED: "false"` plus `up -d` (no rebuild); pin servers with `DC4_CRAWL__TRACKERS` if the public list misbehaves. Remaining tracker knobs: `tracker_list_url` (`DC4_CRAWL__TRACKER_LIST_URL`, default `""` = refresh off — the tree has no TLS client, so point it at a plain-`http://` mirror to enable; refresh every `tracker_list_refresh_secs`, 3600..=604800), `tracker_announces_per_key` (1..=8, default 2), `tracker_scrape_fanout` (1..=4, default 1), `tracker_packets_per_sec` (default 200; scrape flushes charge 2 packets/server = connect + scrape, announces 2/server), `tracker_timeout_secs` (default 3). Announces expose our IP per hash to tracker operators, same exposure class as DHT participation: `started`-only one-shots to a random subset per key (never the whole list; retries draw from unfloored servers first so one floored pick never blocks unfloored capacity), announces carry `left=1` (leecher — `0` would falsely claim seeder), per-(key,tracker) re-announce floors of `max(interval, 60s)`, liveness probes ~1 packet/server/hour, per-tracker series bounded (<= 32 servers). Implementation notes: one socket per pool (fewer FDs than one-per-tracker, same pipelining); first-seen tracker addresses start live optimistically and traffic/sweeps evict the dead (no blocking connect probe at startup). See the `dc4-tracker` crate docs for the full good-citizen subset.
 - **Index and web alive?** `dc4_index_lag` near zero with `dc4_index_docs`
-  tracking the torrent count means the indexer keeps up;
-  `dc4_scrape_due_depth` stuck high means the scrape queue never catches
-  up. On web, `dc4_http_requests_total` climbing with cache hits well
+  tracking the torrent count means the indexer keeps up. The PostgreSQL
+  crawler reports liveness outcomes through `dc4_scrape_total`. On web,
+  `dc4_http_requests_total` climbing with cache hits well
   above misses is healthy; `dc4_rate_limited_total` climbing alone means
   clients hit the rate limit, not an outage.
+
+## Low disk space cleanup
+
+The Compose `storage-sampler` checks available bytes on the PostgreSQL data,
+WAL, and search-index filesystems at startup, every five minutes while
+healthy, and every minute near cleanup. With the defaults:
+
+- Two distinct readings below 8 GiB on the PostgreSQL data filesystem start
+  cleanup. Purge batches stop at 10 GiB. Intake restrictions lift after two
+  distinct readings at or above 10 GiB on all monitored filesystems.
+- Below the 3 GiB reserve on any monitored filesystem, the crawler pauses new
+  queue growth and metadata claims and stops purging. A separate WAL or
+  search-index filesystem below 8 GiB also pauses that intake. In active mode,
+  the indexer suppresses new merges below the index reserve.
+- A missing, invalid, or stale reading suspends deletion and preserves any
+  existing intake pause. Check sampler logs and the crawler's
+  `dc4_storage_sample_valid` and `dc4_storage_free_bytes{mount}` metrics.
+
+Torrents must be at least 30 days old and have three qualifying empty DHT
+seed-filter rounds at least 12 hours apart, followed by a fresh confirmation.
+Peer or seeder activity can defer removal. Cleanup processes the strongest
+zero evidence first. A positive observation can veto deletion through any
+stored alias.
+
+Cleanup attempts up to 100 rows per reading with a 5,000-row episode cap.
+It reviews free bytes after each 1,000 committed removals and pauses if free
+space has failed to increase. PostgreSQL can reuse the freed space internally
+while the filesystem's available byte count stays flat. Track committed
+removals with `dc4_storage_purged_total`.
+
+Set `DC4_STORAGE__MIN_FREE_GIB` in the shell or `deploy/.env` to change the
+8 GiB trigger. Compose also forwards `DC4_STORAGE__RECOVERY_MARGIN_GIB`,
+`DC4_STORAGE__RESERVE_GIB`, `DC4_STORAGE__HEALTHY_POLL_SECS`,
+`DC4_STORAGE__LOW_POLL_SECS`, and `DC4_STORAGE__MODE`. Apply environment changes
+with `docker compose up -d`. Keep the reserve below the trigger and the
+trigger plus recovery margin within the data filesystem's capacity. For other
+storage settings, use the bundled [configuration file](deploy/config/dhtcrawler4.toml)
+or a Compose environment override on the applicable services.
+
+The default mode is `active`. Use `observe` to preview candidates in
+`dc4_storage_would_purge_total` while leaving intake unrestricted, or `off`
+to disable the free-space controller. Routine liveness checks continue in
+both modes.
+
+If the indexer rejects a checkpoint because delete history has expired,
+[rebuild the index](#7-day-to-day-operation) when the index filesystem has
+room for a replacement generation.
+
+### Native sampler
+
+Run this command as a persistent service using an account that can traverse
+the actual PostgreSQL and index paths. The command needs no database
+credentials. Create the parent directory of `storage.sample_file` before
+starting it. The sampler needs write access there, and the crawler and indexer
+need read access to the published file.
+
+```sh
+dhtcrawler4 --config /etc/dhtcrawler4/dhtcrawler4.toml storage-sample \
+  --catalog /path/to/pgdata --index /var/lib/dhtcrawler4/index
+```
+
+Use the same sample-file path, thresholds, and poll intervals for all three
+processes. Add `--wal /path/to/wal` if WAL lives on a separate filesystem.
+The bundled Compose sampler assumes WAL shares the PostgreSQL data volume.
+The sampler measures filesystem availability, so a separate quota or
+tablespace needs its own monitoring.
 
 ## License
 
 MIT. dhtcrawler4 follows the design of Kevin Lynx's dhtcrawler2, and his copyright notice is kept in [LICENSE.txt](LICENSE.txt).
-
-### Low disk space cleanup
-
-The 0.9 crawler uses the Compose `storage-sampler` service to read available bytes on the actual database and index volumes. It checks every five minutes while space is healthy and every minute near cleanup. The default `storage.min_free_gib = 8` starts cleanup after two distinct readings below 8 GiB. The default `storage.recovery_margin_gib = 2` stops cleanup at 10 GiB. Set `DC4_STORAGE__MIN_FREE_GIB` in the Compose environment or `deploy/.env` to override the minimum for both the sampler and crawler. Apply interval and reserve overrides through the same environment. Restart affected roles after changing startup configuration.
-
-Older torrents need three spaced rounds with qualifying empty DHT seed filters and a fresh confirmation before removal. Credible peer or seeder activity defers removal. An invalid disk sample suspends deletion. Below the emergency reserve the crawler pauses new queue growth and metadata claims. PostgreSQL may reuse space internally before the filesystem reports additional free bytes. The crawler stops after a bounded episode and reports when cleanup has failed to produce physical space.
-
-Use `storage.mode = "observe"` on the crawler to preview ranked candidates without deleting them or throttling intake. Use `storage.mode = "off"` to disable space-driven cleanup. For native deployments run `dhtcrawler4 storage-sample --catalog /path/to/pgdata --index /path/to/index` with the same sample-file path as the crawler. Supply `--wal` if WAL lives on its own mount. The bundled sampler assumes PostgreSQL uses the default volume layout.
-
-To upgrade, stop the old crawler, apply migration 14, then start the updated indexer, sampler and crawler. If the indexer reports that its checkpoint predates the retained delete feed, rebuild the index when enough workspace is available. Check `dc4_storage_free_bytes`, `dc4_storage_sample_valid` and `dc4_storage_purged_total` during initial operation.
