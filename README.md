@@ -302,17 +302,18 @@ name pointing at it, e.g. `search.example.org`.
 
 ### 0. Size the machine
 
-Minimum that works without OOM kills (these are the compose `mem_limit`s):
+Docker Compose sets these container memory limits:
 
-| Service    | RAM   | Disk                        |
-| ---------- | ----- | --------------------------- |
-| crawl      | 3 GiB | a few MiB of DHT state      |
-| index      | 1 GiB | grows with the corpus       |
-| web        | 512 MiB | —                         |
-| PostgreSQL | 4 GiB | grows with the corpus       |
+| Service    | RAM   | Disk                   |
+| ---------- | ----- | ---------------------- |
+| crawl      | 6 GiB | a few MiB of DHT state |
+| index      | 1 GiB | grows with the corpus  |
+| web        | 3 GiB | shares the index       |
+| PostgreSQL | 3 GiB | grows with the corpus  |
 
-Use a host with at least 10 GiB RAM (about 8.75 GiB of caps plus room for
-the OS and Docker itself). Disk: tens of GiB to start; the database
+These limits total 13 GiB. Size the host for the services' combined memory
+usage under load and leave room for the OS and Docker. The web limit includes
+the file cache for the search index. Disk: tens of GiB to start; the database
 and the search index grow as torrents are discovered, so leave room (100+ GiB
 is comfortable). Three UDP ports must be reachable from the internet by default: **6881-6883** (one per `crawl.identities`, default 3).
 

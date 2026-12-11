@@ -169,7 +169,8 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
-    mem_limit: 512m
+    # Include room for the page cache of the memory-mapped Tantivy index.
+    mem_limit: 3g
 
 networks:
   backend:
