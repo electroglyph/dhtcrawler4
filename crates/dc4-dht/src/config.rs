@@ -157,12 +157,11 @@ impl DhtConfig {
         // error instead of a wrapped port from `wrapping_add`.
         for bound in [self.bind_v4, self.bind_v6].into_iter().flatten() {
             let port = bound.port();
-            if port != 0 && u32::from(port) + u32::from(self.identities) - 1 > u32::from(u16::MAX) {
+            let last = u32::from(port).saturating_add(self.identities.saturating_sub(1));
+            if port != 0 && last > u32::from(u16::MAX) {
                 return Err(Error::Config(format!(
                     "dht port range {}..{} exceeds 65535 for {} identities",
-                    port,
-                    u32::from(port) + u32::from(self.identities) - 1,
-                    self.identities
+                    port, last, self.identities
                 )));
             }
         }
@@ -549,8 +548,10 @@ mod tests {
         // The default share must validate (whatever it is tuned to); NaN would
         // silently disable or misbehave, so it is rejected explicitly.
         assert!(DhtConfig::default().validate().is_ok());
-        let mut tuning = DhtTuning::default();
-        tuning.sampler_live_share = f64::NAN;
+        let mut tuning = DhtTuning {
+            sampler_live_share: f64::NAN,
+            ..Default::default()
+        };
         let bad = DhtConfig {
             tuning: tuning.clone(),
             ..DhtConfig::default()

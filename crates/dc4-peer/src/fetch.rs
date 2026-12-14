@@ -82,11 +82,9 @@ async fn within<F: Future>(deadline: Option<Instant>, f: F) -> Result<F::Output,
 }
 
 fn our_peer_id() -> [u8; PEER_ID_LEN] {
-    let mut id = [0u8; PEER_ID_LEN];
-    let random: [u8; PEER_ID_LEN] = rand::random();
-    let n = PEER_ID_PREFIX.len();
-    id[..n].copy_from_slice(PEER_ID_PREFIX);
-    id[n..].copy_from_slice(&random[n..]);
+    let mut id: [u8; PEER_ID_LEN] = rand::random();
+    const PREFIX_LEN: usize = PEER_ID_PREFIX.len();
+    id[..PREFIX_LEN].copy_from_slice(PEER_ID_PREFIX);
     id
 }
 

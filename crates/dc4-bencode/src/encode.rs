@@ -116,42 +116,27 @@ fn write_bytes(b: &[u8], out: &mut Vec<u8>) {
 
 /// Appends `v` as decimal without allocating.
 fn write_i64(v: i64, out: &mut Vec<u8>) {
-    if v == 0 {
-        out.push(b'0');
-        return;
-    }
-    let neg = v < 0;
-    // Use unsigned magnitude so `i64::MIN` does not overflow on negation.
-    let mut mag = v.unsigned_abs() as u64;
-    let mut buf = [0u8; 20];
-    let mut len = 0;
-    while mag > 0 {
-        buf[len] = b'0' + (mag % 10) as u8;
-        mag /= 10;
-        len += 1;
-    }
-    if neg {
+    if v < 0 {
         out.push(b'-');
     }
-    for i in (0..len).rev() {
-        out.push(buf[i]);
-    }
+    write_decimal(v.unsigned_abs(), out);
 }
 
-/// Appends `v` as decimal without allocating.
-fn write_usize(mut v: usize, out: &mut Vec<u8>) {
-    if v == 0 {
-        out.push(b'0');
-        return;
-    }
+fn write_usize(v: usize, out: &mut Vec<u8>) {
+    write_decimal(v as u64, out);
+}
+
+// A u64 has at most 20 decimal digits. Fill the suffix from right to left.
+fn write_decimal(mut value: u64, out: &mut Vec<u8>) {
     let mut buf = [0u8; 20];
-    let mut len = 0;
-    while v > 0 {
-        buf[len] = b'0' + (v % 10) as u8;
-        v /= 10;
-        len += 1;
+    let mut start = buf.len();
+    for (index, slot) in buf.iter_mut().enumerate().rev() {
+        start = index;
+        *slot = b'0'.saturating_add((value % 10) as u8);
+        value /= 10;
+        if value == 0 {
+            break;
+        }
     }
-    for i in (0..len).rev() {
-        out.push(buf[i]);
-    }
+    out.extend_from_slice(buf.split_at(start).1);
 }

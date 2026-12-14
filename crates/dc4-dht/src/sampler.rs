@@ -428,8 +428,9 @@ impl LiveRing {
     /// capacity.
     fn offer(&mut self, addr: SocketAddr) {
         if self.index.contains(&addr) {
-            if let Some(pos) = self.entries.iter().position(|e| e.addr == addr) {
-                let mut e = self.entries.remove(pos).expect("indexed entry exists");
+            if let Some(pos) = self.entries.iter().position(|e| e.addr == addr)
+                && let Some(mut e) = self.entries.remove(pos)
+            {
                 e.fails = 0;
                 self.entries.push_back(e);
             }
@@ -1525,8 +1526,10 @@ mod tests {
 
     #[test]
     fn live_probe_due_respects_share() {
-        let mut tuning = DhtTuning::default();
-        tuning.sampler_live_share = 0.0;
+        let mut tuning = DhtTuning {
+            sampler_live_share: 0.0,
+            ..Default::default()
+        };
         assert!(!live_probe_due(&tuning));
         tuning.sampler_live_share = f64::NAN;
         assert!(!live_probe_due(&tuning), "NaN never probes");
@@ -1539,7 +1542,7 @@ mod tests {
         // The default 10% share as a statistical check: 10k seeded draws,
         // 8–12% must probe live. ±2pp is ±6.6σ at N=10k, so a fixed seed
         // never flakes yet a broken ratio (e.g. 0/100%) fails loudly.
-        let mut rng = StdRng::seed_from_u64(0x5eed_10);
+        let mut rng = StdRng::seed_from_u64(0x005e_ed10);
         let n = 10_000u32;
         let mut live = 0u32;
         for _ in 0..n {

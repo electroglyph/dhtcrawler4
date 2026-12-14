@@ -104,38 +104,34 @@ impl Assembly {
     pub(crate) fn next_requests(&mut self) -> Vec<usize> {
         let mut out = Vec::new();
         let now = Instant::now();
-        for index in 0..self.state.len() {
+        for (index, (state, stamp)) in self.state.iter().zip(&mut self.requested_at).enumerate() {
             if out.len() >= MAX_PIPELINED_REQUESTS {
                 break;
             }
-            if self.state[index] == PieceState::Requested && self.is_expired(index, now) {
-                self.requested_at[index] = Some(now);
+            if *state == PieceState::Requested
+                && stamp.is_some_and(|at| now.duration_since(at) >= PIECE_RETRY_AFTER)
+            {
+                *stamp = Some(now);
                 out.push(index);
             }
         }
         while self.outstanding < MAX_PIPELINED_REQUESTS && out.len() < MAX_PIPELINED_REQUESTS {
-            let Some(state) = self.state.get_mut(self.next) else {
+            let Some((state, stamp)) = self
+                .state
+                .get_mut(self.next)
+                .zip(self.requested_at.get_mut(self.next))
+            else {
                 break;
             };
             if *state == PieceState::NotRequested {
                 *state = PieceState::Requested;
-                self.requested_at[self.next] = Some(now);
+                *stamp = Some(now);
                 out.push(self.next);
                 self.outstanding = self.outstanding.saturating_add(1);
             }
             self.next = self.next.saturating_add(1);
         }
         out
-    }
-
-    /// True when piece `index` was requested at least [`PIECE_RETRY_AFTER`]
-    /// ago. A missing stamp means never requested, which never expires.
-    fn is_expired(&self, index: usize, now: Instant) -> bool {
-        self.requested_at
-            .get(index)
-            .copied()
-            .flatten()
-            .is_some_and(|at| now.duration_since(at) >= PIECE_RETRY_AFTER)
     }
 
     /// True when `piece` names a piece we asked for and still await: a

@@ -348,7 +348,7 @@ impl Inner {
         let mut next_index = std::collections::HashMap::new();
         let mut own = OwnAddrs::default();
         for (family, _, local) in &bound {
-            let index = next_index.entry(*family).or_insert(0);
+            let index = next_index.entry(*family).or_insert(0usize);
             let saved = saved
                 .as_ref()
                 .and_then(|s| s.identities(*family).get(*index));
@@ -356,16 +356,16 @@ impl Inner {
             if let Some(ip) = saved_external_ip(saved, *family, policy) {
                 own.add(SocketAddr::new(ip, local.port()));
             }
-            *index += 1;
+            *index = index.saturating_add(1);
         }
         let own = Arc::new(own);
         let mut next_index = std::collections::HashMap::new();
         let sockets = bound
             .into_iter()
             .map(|b| {
-                let index = next_index.entry(b.0).or_insert(0);
+                let index = next_index.entry(b.0).or_insert(0usize);
                 let saved = saved.as_ref().and_then(|s| s.identities(b.0).get(*index));
-                *index += 1;
+                *index = index.saturating_add(1);
                 Arc::new(SocketNode::new(
                     b,
                     saved,
@@ -1136,7 +1136,7 @@ impl Inner {
         if self.sockets.iter().all(|s| s.family != family) {
             return None;
         }
-        merged.sort_by(|a, b| a.id.distance(target).cmp(&b.id.distance(target)));
+        merged.sort_by_key(|a| a.id.distance(target));
         merged.truncate(K);
         Some(merged)
     }
@@ -1864,13 +1864,15 @@ mod tests {
         // other acquirable. Small budgets keep the drain instant, so no
         // refill lands mid-test (100 ms emission at 10/s).
         async fn node_with(scrape: u32, fetch: u32) -> Arc<Inner> {
-            let mut cfg = DhtConfig::default();
-            cfg.bind_v4 = Some("127.0.0.1:0".parse().unwrap());
-            cfg.bind_v6 = None;
-            cfg.allow_private_addrs = true;
+            let mut cfg = DhtConfig {
+                bind_v4: Some("127.0.0.1:0".parse().unwrap()),
+                bind_v6: None,
+                allow_private_addrs: true,
+                scrape_packets_per_sec: scrape,
+                fetch_packets_per_sec: fetch,
+                ..Default::default()
+            };
             cfg.tuning.limits_by_endpoint = true;
-            cfg.scrape_packets_per_sec = scrape;
-            cfg.fetch_packets_per_sec = fetch;
             let (tx, _rx) = mpsc::channel(1);
             Arc::new(Inner::new(cfg, tx).await.unwrap())
         }
@@ -1914,13 +1916,15 @@ mod tests {
         // This pins the `query_*` -> bucket wiring, not just bucket
         // independence.
         async fn node_with(scrape: u32, fetch: u32) -> Arc<Inner> {
-            let mut cfg = DhtConfig::default();
-            cfg.bind_v4 = Some("127.0.0.1:0".parse().unwrap());
-            cfg.bind_v6 = None;
-            cfg.allow_private_addrs = true;
+            let mut cfg = DhtConfig {
+                bind_v4: Some("127.0.0.1:0".parse().unwrap()),
+                bind_v6: None,
+                allow_private_addrs: true,
+                scrape_packets_per_sec: scrape,
+                fetch_packets_per_sec: fetch,
+                ..Default::default()
+            };
             cfg.tuning.limits_by_endpoint = true;
-            cfg.scrape_packets_per_sec = scrape;
-            cfg.fetch_packets_per_sec = fetch;
             // Cross-direction calls miss (silent loopback target) and must fail
             // fast on timeout, not hang the test. A 1 ms send-wait keeps
             // the drained direction throttled (no refill can land in 1 ms)
@@ -1996,10 +2000,12 @@ mod tests {
 
     #[tokio::test]
     async fn bind_sockets_gives_each_identity_its_own_port() {
-        let mut cfg = DhtConfig::default();
-        cfg.bind_v4 = Some("127.0.0.1:0".parse().unwrap());
-        cfg.bind_v6 = None;
-        cfg.identities = 3;
+        let cfg = DhtConfig {
+            bind_v4: Some("127.0.0.1:0".parse().unwrap()),
+            bind_v6: None,
+            identities: 3,
+            ..Default::default()
+        };
         let bound = bind_sockets(&cfg).unwrap();
         assert_eq!(bound.len(), 3);
         let mut ports: Vec<u16> = bound.iter().map(|(_, _, local)| local.port()).collect();
@@ -2011,10 +2017,12 @@ mod tests {
 
     #[tokio::test]
     async fn bind_sockets_single_identity_is_todays_behavior() {
-        let mut cfg = DhtConfig::default();
-        cfg.bind_v4 = Some("127.0.0.1:0".parse().unwrap());
-        cfg.bind_v6 = None;
-        cfg.identities = 1;
+        let cfg = DhtConfig {
+            bind_v4: Some("127.0.0.1:0".parse().unwrap()),
+            bind_v6: None,
+            identities: 1,
+            ..Default::default()
+        };
         let bound = bind_sockets(&cfg).unwrap();
         assert_eq!(bound.len(), 1);
     }
@@ -2025,10 +2033,12 @@ mod tests {
         // `Error::Bind` (a clear config error) instead of silently sharing.
         let holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
-        let mut cfg = DhtConfig::default();
-        cfg.bind_v4 = Some(SocketAddr::new("127.0.0.1".parse().unwrap(), port));
-        cfg.bind_v6 = None;
-        cfg.identities = 1;
+        let cfg = DhtConfig {
+            bind_v4: Some(SocketAddr::new("127.0.0.1".parse().unwrap(), port)),
+            bind_v6: None,
+            identities: 1,
+            ..Default::default()
+        };
         match bind_sockets(&cfg) {
             Err(Error::Bind { addr, .. }) => assert_eq!(addr.port(), port),
             other => panic!("expected a Bind error, got {other:?}"),
@@ -2046,10 +2056,12 @@ mod tests {
         // identity 0 binds `taken - 1` and identity 1 hits `taken`.
         let base = taken.wrapping_sub(1);
         assert_ne!(base, 0, "test needs a non-zero base port");
-        let mut cfg = DhtConfig::default();
-        cfg.bind_v4 = Some(SocketAddr::new("127.0.0.1".parse().unwrap(), base));
-        cfg.bind_v6 = None;
-        cfg.identities = 2;
+        let cfg = DhtConfig {
+            bind_v4: Some(SocketAddr::new("127.0.0.1".parse().unwrap(), base)),
+            bind_v6: None,
+            identities: 2,
+            ..Default::default()
+        };
         match bind_sockets(&cfg) {
             Err(Error::Bind { addr, .. }) => assert_eq!(addr.port(), taken),
             other => panic!("expected a Bind error for identity 1, got {other:?}"),
@@ -2063,10 +2075,12 @@ mod tests {
         // Probe high ports for a free consecutive pair; skip the assert
         // only if the box has no free pair in the probe window.
         for base in (48100u16..48300).step_by(4) {
-            let mut cfg = DhtConfig::default();
-            cfg.bind_v4 = Some(SocketAddr::new("127.0.0.1".parse().unwrap(), base));
-            cfg.bind_v6 = None;
-            cfg.identities = 2;
+            let cfg = DhtConfig {
+                bind_v4: Some(SocketAddr::new("127.0.0.1".parse().unwrap(), base)),
+                bind_v6: None,
+                identities: 2,
+                ..Default::default()
+            };
             let bound = match bind_sockets(&cfg) {
                 Ok(b) => b,
                 Err(_) => continue,

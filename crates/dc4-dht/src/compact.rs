@@ -136,30 +136,38 @@ pub fn decode_bep42_ip(bytes: &[u8]) -> Option<SocketAddr> {
 /// 18 for IPv6) and returns the number of bytes written, so hot encode
 /// paths can reuse one stack buffer instead of heap-allocating per peer.
 pub fn encode_peer_scratch(addr: &SocketAddr, scratch: &mut [u8; COMPACT_PEER_V6_LEN]) -> usize {
+    encoded_peer(addr, scratch).len()
+}
+
+pub(crate) fn encoded_peer<'a>(
+    addr: &SocketAddr,
+    scratch: &'a mut [u8; COMPACT_PEER_V6_LEN],
+) -> &'a [u8] {
+    let port = addr.port().to_be_bytes();
     match addr {
-        SocketAddr::V4(a) => scratch[..4].copy_from_slice(&a.ip().octets()),
-        SocketAddr::V6(a) => scratch[..16].copy_from_slice(&a.ip().octets()),
+        SocketAddr::V4(a) => {
+            scratch[..4].copy_from_slice(&a.ip().octets());
+            scratch[4..6].copy_from_slice(&port);
+            &scratch[..6]
+        }
+        SocketAddr::V6(a) => {
+            scratch[..16].copy_from_slice(&a.ip().octets());
+            scratch[16..].copy_from_slice(&port);
+            scratch
+        }
     }
-    let n = match addr {
-        SocketAddr::V4(_) => COMPACT_PEER_V4_LEN,
-        SocketAddr::V6(_) => COMPACT_PEER_V6_LEN,
-    };
-    scratch[n - 2..n].copy_from_slice(&addr.port().to_be_bytes());
-    n
 }
 
 /// Appends the compact form of `addr` (6 or 18 bytes) to `out`.
 pub fn encode_peer_into(addr: &SocketAddr, out: &mut Vec<u8>) {
     let mut scratch = [0u8; COMPACT_PEER_V6_LEN];
-    let n = encode_peer_scratch(addr, &mut scratch);
-    out.extend_from_slice(&scratch[..n]);
+    out.extend_from_slice(encoded_peer(addr, &mut scratch));
 }
 
 /// The compact form of `addr` (6 or 18 bytes).
 pub fn encode_peer(addr: &SocketAddr) -> Vec<u8> {
     let mut scratch = [0u8; COMPACT_PEER_V6_LEN];
-    let n = encode_peer_scratch(addr, &mut scratch);
-    scratch[..n].to_vec()
+    encoded_peer(addr, &mut scratch).to_vec()
 }
 
 /// Decodes a compact node list of the given family. Returns `None` when the

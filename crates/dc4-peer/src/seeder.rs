@@ -287,7 +287,8 @@ async fn handle(
                 // In-range pieces, cycling: every request must be answered,
                 // but answers stop at the cap.
                 for piece in 0..METADATA_REQUESTS_SENT {
-                    let piece = i64::try_from(piece % piece_count.max(1)).unwrap_or(i64::MAX);
+                    let piece = i64::try_from(piece.checked_rem(piece_count).unwrap_or(0))
+                        .unwrap_or(i64::MAX);
                     out.extend_from_slice(&wire::extended_frame(
                         out_id,
                         &wire::metadata_request_body(piece),

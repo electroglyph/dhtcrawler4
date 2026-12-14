@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use dc4_core::DhtKey;
 
 /// Magic connection ID every `connect` request starts with.
-pub const CONNECT_MAGIC: u64 = 0x4172_7101_980;
+pub const CONNECT_MAGIC: u64 = 0x0417_2710_1980;
 /// Max infohashes per scrape request: 16-byte header + 20 bytes each fits
 /// one datagram at 74 ("up to about 74 torrents at once" per the BEP).
 pub const MAX_SCRAPE_HASHES: usize = 74;
@@ -56,16 +56,16 @@ pub fn error_text(packet: &[u8]) -> Option<String> {
     if action != ACTION_ERROR {
         return None;
     }
-    String::from_utf8(packet[8..].to_vec()).ok()
+    String::from_utf8(packet.get(8..)?.to_vec()).ok()
 }
 
-fn split_header(packet: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn split_header(packet: &[u8]) -> Option<(u32, u32)> {
     if packet.len() < 8 {
         return None;
     }
     Some((
-        u32::from_be_bytes(packet[0..4].try_into().ok()?),
-        u32::from_be_bytes(packet[4..8].try_into().ok()?),
+        u32::from_be_bytes(packet.get(0..4)?.try_into().ok()?),
+        u32::from_be_bytes(packet.get(4..8)?.try_into().ok()?),
     ))
 }
 
@@ -86,7 +86,7 @@ pub fn encode_scrape(connection_id: u64, txn: u32, keys: &[DhtKey]) -> Vec<u8> {
     out.extend_from_slice(&connection_id.to_be_bytes());
     out.extend_from_slice(&ACTION_SCRAPE.to_be_bytes());
     out.extend_from_slice(&txn.to_be_bytes());
-    for k in &keys[..n] {
+    for k in keys.iter().take(n) {
         out.extend_from_slice(&k.0);
     }
     out
@@ -134,7 +134,7 @@ pub fn decode_connect(packet: &[u8]) -> Option<u64> {
     if action != ACTION_CONNECT {
         return None;
     }
-    Some(u64::from_be_bytes(packet[8..16].try_into().ok()?))
+    Some(u64::from_be_bytes(packet.get(8..16)?.try_into().ok()?))
 }
 
 /// Decodes an `announce` reply body: interval plus IPv4 peers.
@@ -146,10 +146,10 @@ pub fn decode_announce(packet: &[u8]) -> Option<AnnounceReply> {
     if action != ACTION_ANNOUNCE {
         return None;
     }
-    let interval_secs = u32::from_be_bytes(packet[8..12].try_into().ok()?);
-    let rest = &packet[20..];
+    let interval_secs = u32::from_be_bytes(packet.get(8..12)?.try_into().ok()?);
+    let rest = packet.get(20..)?;
     let mut peers = Vec::with_capacity(rest.len() / 6);
-    for chunk in rest.chunks_exact(6) {
+    for chunk in rest.as_chunks::<6>().0 {
         let ip = std::net::Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
         let port = u16::from_be_bytes([chunk[4], chunk[5]]);
         if port != 0 {
@@ -172,7 +172,7 @@ pub fn decode_scrape(packet: &[u8], want: usize) -> Option<Vec<ScrapeRow>> {
         return None;
     }
     let mut rows = Vec::with_capacity(want.min(MAX_SCRAPE_HASHES));
-    for chunk in packet[8..].chunks_exact(12).take(want) {
+    for chunk in packet.get(8..)?.as_chunks::<12>().0.iter().take(want) {
         rows.push(ScrapeRow {
             seeders: u32::from_be_bytes(chunk[0..4].try_into().ok()?),
             completed: u32::from_be_bytes(chunk[4..8].try_into().ok()?),

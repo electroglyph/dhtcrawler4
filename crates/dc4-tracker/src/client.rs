@@ -107,6 +107,8 @@ pub struct AnnounceOutcome {
     pub server_peers: Vec<(String, usize)>,
 }
 
+type AnnounceMemo = (Instant, u32, usize);
+
 /// The pool. Passive: the crawl role drives refresh and sweeps.
 /// Per-tracker metric labels are bounded (see [`METRIC_CONN_REFRESH`]).
 pub struct TrackerPool {
@@ -120,12 +122,12 @@ pub struct TrackerPool {
     servers: Mutex<ServerSet>,
     /// Per-key re-announce aggregate: (announced-at, max floor, unioned
     /// peers). Fast gate for retries; bounded to [`ANNOUNCE_MEMO_KEYS`].
-    announced: Mutex<LruCache<DhtKey, (Instant, u32, usize)>>,
+    announced: Mutex<LruCache<DhtKey, AnnounceMemo>>,
     /// Per-(key,tracker) floor: ((key, tracker label), (announced-at,
     /// that tracker's floor, that tracker's peer count)). Honors each
     /// tracker's announce-response `interval` as its own floor; bounded
     /// to [`ANNOUNCE_DETAIL_KEYS`] like hints.
-    announced_by_tracker: Mutex<LruCache<(DhtKey, String), (Instant, u32, usize)>>,
+    announced_by_tracker: Mutex<LruCache<(DhtKey, String), AnnounceMemo>>,
     /// Seeded once per pool from the OS (not per call, not per key — no
     /// correlation games). Tests pin it via `seed_rng` for determinism.
     rng: Mutex<StdRng>,
@@ -161,13 +163,13 @@ impl TrackerPool {
                 ANNOUNCE_MEMO_KEYS
                     .try_into()
                     .ok()
-                    .unwrap_or(std::num::NonZeroUsize::new(1).expect("non-zero")),
+                    .unwrap_or(std::num::NonZeroUsize::MIN),
             )),
             announced_by_tracker: Mutex::new(LruCache::new(
                 ANNOUNCE_DETAIL_KEYS
                     .try_into()
                     .ok()
-                    .unwrap_or(std::num::NonZeroUsize::new(1).expect("non-zero")),
+                    .unwrap_or(std::num::NonZeroUsize::MIN),
             )),
             // Seeded once from the OS: `rand::random` draws from the
             // OS RNG, so each pool gets an unpredictable stream.
@@ -591,12 +593,12 @@ impl TrackerPool {
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            let packet = &buf[..len];
-            if packet.len() < 8 {
+            let Some(packet) = buf.get(..len) else {
                 continue;
-            }
-            let action = u32::from_be_bytes(packet[0..4].try_into().unwrap_or([0; 4]));
-            let txn = u32::from_be_bytes(packet[4..8].try_into().unwrap_or([0; 4]));
+            };
+            let Some((action, txn)) = codec::split_header(packet) else {
+                continue;
+            };
             // Tracker `error` replies (action 3) previously vanished here
             // and waiters timed out. Now they wake the waiter as
             // `Reply::Error`, and an "invalid connection ID" text

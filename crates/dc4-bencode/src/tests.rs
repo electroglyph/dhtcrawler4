@@ -279,9 +279,7 @@ fn regression_f01_drop_deep_handles_dicts() {
     raw.push(b'i');
     raw.push(b'1');
     raw.push(b'e');
-    for _ in 0..depth {
-        raw.push(b'e');
-    }
+    raw.extend(std::iter::repeat_n(b'e', depth));
     let limits = Limits {
         max_depth: depth + 10,
         max_items: usize::MAX / 2,

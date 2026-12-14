@@ -426,8 +426,8 @@ fn to_value(msg: &Message) -> OwnedValue {
     }
     if let Some(ip) = &msg.ip {
         let mut scratch = [0u8; compact::COMPACT_PEER_V6_LEN];
-        let n = compact::encode_peer_scratch(ip, &mut scratch);
-        top.insert(key(b"ip"), OwnedValue::bytes(&scratch[..n]));
+        let bytes = compact::encoded_peer(ip, &mut scratch);
+        top.insert(key(b"ip"), OwnedValue::bytes(bytes));
     }
     if msg.read_only {
         top.insert(key(b"ro"), OwnedValue::Int(1));
@@ -527,8 +527,8 @@ fn response_fields(r: &Response) -> BTreeMap<Vec<u8>, OwnedValue> {
             .iter()
             .map(|v| {
                 let mut scratch = [0u8; compact::COMPACT_PEER_V6_LEN];
-                let n = compact::encode_peer_scratch(v, &mut scratch);
-                OwnedValue::bytes(&scratch[..n])
+                let bytes = compact::encoded_peer(v, &mut scratch);
+                OwnedValue::bytes(bytes)
             })
             .collect();
         d.insert(key(b"values"), OwnedValue::List(list));

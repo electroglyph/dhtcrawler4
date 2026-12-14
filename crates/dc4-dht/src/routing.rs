@@ -421,7 +421,7 @@ impl RoutingTable {
         // The position is reused for the mutation below; only `by_addr`
         // changes in between, so it still addresses the same entry.
         let pos = bucket.nodes.iter().position(|n| n.id == cand.id)?;
-        let entry = &bucket.nodes[pos];
+        let entry = bucket.nodes.get(pos)?;
         if entry.addr != cand.addr {
             // The ID shows up at another endpoint: follow it only on proof, and
             // only if the old endpoint is not known to be working.
@@ -652,7 +652,7 @@ impl RoutingTable {
             .map(|e| (e.id.distance(target), e.node()))
             .collect();
         if all.len() > count {
-            all.select_nth_unstable_by_key(count - 1, |(d, _)| *d);
+            all.select_nth_unstable_by_key(count.saturating_sub(1), |(d, _)| *d);
             all.truncate(count);
         }
         all.sort_unstable_by_key(|(d, _)| *d);
@@ -688,7 +688,7 @@ impl RoutingTable {
             }
             // Only the `max` oldest buckets are returned, so partition them
             // off instead of sorting the whole tail.
-            due.select_nth_unstable(max - 1);
+            due.select_nth_unstable(max.saturating_sub(1));
             due.truncate(max);
         }
         due.sort_unstable();
@@ -882,7 +882,7 @@ mod tests {
             .filter(|e| e.confirmed() && t.status(e, now) != Status::Bad)
             .map(|e| (e.id.distance(&target), e.node()))
             .collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.sort_by_key(|a| a.0);
         let total = keyed.len();
         assert!(total > 8);
         for count in [0, 1, 7, 8, 9, total - 1, total, total + 5] {

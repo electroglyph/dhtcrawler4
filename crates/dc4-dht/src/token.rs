@@ -73,7 +73,7 @@ fn compute(secret: &[u8; SECRET_LEN], ip: IpAddr) -> [u8; TOKEN_LEN] {
         IpAddr::V4(v4) => hasher.update(v4.octets()),
         IpAddr::V6(v6) => hasher.update(v6.octets()),
     }
-    let digest = hasher.finalize();
+    let digest: [u8; 20] = hasher.finalize().into();
     let mut out = [0u8; TOKEN_LEN];
     out.copy_from_slice(&digest[..TOKEN_LEN]);
     out

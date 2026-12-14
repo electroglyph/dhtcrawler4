@@ -84,7 +84,7 @@ fn route_sockets(inner: &crate::node::Inner, target: &NodeId) -> Vec<Arc<crate::
         .collect();
     closest_per_family(&ids, target)
         .into_iter()
-        .map(|i| Arc::clone(&inner.sockets[i]))
+        .filter_map(|i| inner.sockets.get(i).cloned())
         .collect()
 }
 
@@ -131,7 +131,7 @@ fn fallback_sockets(
     let primary = closest_per_family(&ids, target);
     fallback_per_family(&ids, target, &primary)
         .into_iter()
-        .map(|i| Arc::clone(&inner.sockets[i]))
+        .filter_map(|i| inner.sockets.get(i).cloned())
         .collect()
 }
 
