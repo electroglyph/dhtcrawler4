@@ -326,7 +326,7 @@ async fn hydrate<B: Backend>(
 ///   ([`boosted_at`]), fresh estimates only.
 /// * Anything else: untouched (the index already ordered it).
 pub(crate) fn order_page(
-    torrents: &mut Vec<(TorrentRecord, Shown)>,
+    torrents: &mut [(TorrentRecord, Shown)],
     scores: &HashMap<i64, f32>,
     sort: Sort,
     freshness: Duration,

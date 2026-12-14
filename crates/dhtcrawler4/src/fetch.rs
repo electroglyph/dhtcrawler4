@@ -1119,14 +1119,15 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                     progress = progress.saturating_add(1);
                     // Triage-positive keys go to the announce stage; the
                     // rest stay DHT-only.
-                    if seeders.is_some_and(|s| s > 0) && announce.is_none() {
-                        if let Some(t) = self.tracker.clone() {
-                            let fut = async move { t.announce_peers(key).await };
-                            announce = Some(
-                                Box::pin(fut)
-                                    as Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send>>,
-                            );
-                        }
+                    if seeders.is_some_and(|s| s > 0)
+                        && announce.is_none()
+                        && let Some(t) = self.tracker.clone()
+                    {
+                        let fut = async move { t.announce_peers(key).await };
+                        announce = Some(
+                            Box::pin(fut)
+                                as Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send>>,
+                        );
                     }
                 }
                 tracker_peers = async {

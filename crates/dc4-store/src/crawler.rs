@@ -1242,7 +1242,8 @@ impl Store {
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         lock_change_shared(&mut tx).await?;
-        let row: Option<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+        type TorrentKeys = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let row: Option<TorrentKeys> = sqlx::query_as(
             "SELECT dht_key, info_hash_v1, info_hash_v2 FROM torrents WHERE id = $1",
         )
         .bind(id)

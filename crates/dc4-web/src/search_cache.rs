@@ -122,9 +122,12 @@ impl Inner {
         if appended {
             // Repeated additions must never extend an earlier deadline.
             for (_, entry) in &mut self.map {
-                entry.expires_at = entry
-                    .expires_at
-                    .min(entry.inserted_at + Duration::from_secs(30));
+                entry.expires_at = entry.expires_at.min(
+                    entry
+                        .inserted_at
+                        .checked_add(Duration::from_secs(30))
+                        .unwrap_or(entry.expires_at),
+                );
             }
         } else {
             self.map.clear();

@@ -370,6 +370,8 @@ fn decoded_list<'a>(
     Some(out)
 }
 
+type PathComponents<'a> = (Vec<Cow<'a, str>>, Vec<String>, bool);
+
 /// Decoded components plus sanitised components for one v1 file, preferring
 /// `path.utf-8` but falling back to `path` when the preferred value
 /// sanitises to nothing. When both lists exist with equal length, falls back
@@ -390,35 +392,35 @@ fn decoded_list<'a>(
 fn sanitised_path_components<'a>(
     fd: &'a Dict<'a>,
     enc: Option<&'static Encoding>,
-) -> Result<(Vec<Cow<'a, str>>, Vec<String>, bool), ParseError> {
+) -> Result<PathComponents<'a>, ParseError> {
     let pref_dec = decoded_list(fd, b"path.utf-8", enc, true);
     let leg_dec = decoded_list(fd, b"path", enc, false);
     if pref_dec.is_none() && leg_dec.is_none() {
         return Err(ParseError::InvalidField("path"));
     }
     // Equal-length per-component fallback preserves the most valid entries.
-    if let (Some(p), Some(l)) = (&pref_dec, &leg_dec) {
-        if p.len() == l.len() {
-            let mut comps = Vec::with_capacity(p.len());
-            let mut san = Vec::new();
-            for (a, b) in p.iter().zip(l.iter()) {
-                let s = sanitize_path_component(a).or_else(|| sanitize_path_component(b));
-                if let Some(s) = s {
-                    san.push(s);
-                }
-                // For padding checks keep the preferred raw when present.
-                comps.push(a.clone());
+    if let (Some(p), Some(l)) = (&pref_dec, &leg_dec)
+        && p.len() == l.len()
+    {
+        let mut comps = Vec::with_capacity(p.len());
+        let mut san = Vec::new();
+        for (a, b) in p.iter().zip(l.iter()) {
+            let s = sanitize_path_component(a).or_else(|| sanitize_path_component(b));
+            if let Some(s) = s {
+                san.push(s);
             }
-            if !san.is_empty() {
-                let last_valid = p.last().zip(l.last()).is_some_and(|(a, b)| {
-                    sanitize_path_component(a)
-                        .or_else(|| sanitize_path_component(b))
-                        .is_some()
-                });
-                return Ok((comps, san, last_valid));
-            }
-            // Preferred sanitised to nothing: fall through to legacy below.
+            // For padding checks keep the preferred raw when present.
+            comps.push(a.clone());
         }
+        if !san.is_empty() {
+            let last_valid = p.last().zip(l.last()).is_some_and(|(a, b)| {
+                sanitize_path_component(a)
+                    .or_else(|| sanitize_path_component(b))
+                    .is_some()
+            });
+            return Ok((comps, san, last_valid));
+        }
+        // Preferred sanitised to nothing: fall through to legacy below.
     }
     // Whole-list preference with post-sanitisation fallback.
     if let Some(comps) = pref_dec {
@@ -520,10 +522,8 @@ fn v1_files(
                 // A cut path is shown component-wise below: showing the
                 // truncated join too would burn the text budget twice for
                 // the same entry.
-                if whole {
-                    if let Some(p) = &path {
-                        whole &= files.show_joined(p);
-                    }
+                if whole && let Some(p) = &path {
+                    whole &= files.show_joined(p);
                 }
             }
             if !whole {
@@ -541,10 +541,11 @@ fn v1_files(
         // A single file has no directory part, so the `.pad`-directory rule
         // cannot apply; only `attr` or the legacy padding name mark it.
         let padding = is_padding(None, comp.as_deref(), attr) || is_padding(None, Some(name), attr);
-        if let Some(p) = &comp {
-            if p != name && !files.show_joined(p) {
-                files.show(p);
-            }
+        if let Some(p) = &comp
+            && p != name
+            && !files.show_joined(p)
+        {
+            files.show(p);
         }
         files.add(padding, length, comp)
     }
@@ -650,10 +651,8 @@ impl OpenDirs {
             whole = !capped.cut;
             path = capped.finish();
             // As above: a cut path is shown component-wise below.
-            if whole {
-                if let Some(p) = &path {
-                    whole &= files.show_joined(p);
-                }
+            if whole && let Some(p) = &path {
+                whole &= files.show_joined(p);
             }
         }
         if !whole {
@@ -678,7 +677,7 @@ fn walk_file_tree(
     if root.contains_key(b"") {
         return Err(ParseError::InvalidFileTree("the root is a file"));
     }
-    if root.len() == 0 {
+    if root.is_empty() {
         return Err(ParseError::InvalidFileTree("empty file tree"));
     }
     let recorded = files.file_count;

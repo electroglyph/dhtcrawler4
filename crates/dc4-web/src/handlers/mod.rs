@@ -390,7 +390,8 @@ mod tests {
     fn scraped_record(est: Option<u64>, scraped_ago_secs: Option<i64>) -> TorrentRecord {
         let mut r = record("x", &[]);
         r.seeders_est = est;
-        r.last_scraped_at = scraped_ago_secs.map(|s| Utc::now() - chrono::Duration::seconds(s));
+        r.last_scraped_at = scraped_ago_secs
+            .and_then(|s| Utc::now().checked_sub_signed(chrono::Duration::seconds(s)));
         r
     }
 

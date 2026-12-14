@@ -858,13 +858,11 @@ proptest! {
     #[test]
     fn tokenizer_never_panics(s in any::<String>()) {
         let tokens = Dc4Tokenizer::new().tokens(&s);
+        prop_assert!(tokens.is_sorted_by(|a, b| a.position < b.position));
         for (i, t) in tokens.iter().enumerate() {
             prop_assert!(!t.text.is_empty() && t.text.len() <= MAX_TOKEN_BYTES);
             // Positions may have gaps from dropped overlong tokens.
             prop_assert!(t.position >= i);
-            if i > 0 {
-                prop_assert!(t.position > tokens[i - 1].position);
-            }
             prop_assert!(t.offset_from <= t.offset_to && t.offset_to <= s.len());
             prop_assert!(s.is_char_boundary(t.offset_from) && s.is_char_boundary(t.offset_to));
         }
@@ -873,13 +871,11 @@ proptest! {
     #[test]
     fn cjk1_tokens_are_single_characters(s in any::<String>()) {
         let tokens = Cjk1Tokenizer::new().tokens(&s);
+        prop_assert!(tokens.is_sorted_by(|a, b| a.position < b.position));
         for (i, t) in tokens.iter().enumerate() {
             prop_assert!(is_cjk_unigram(&t.text), "{:?}", t.text);
             prop_assert!(t.text.len() <= MAX_TOKEN_BYTES);
             prop_assert!(t.position >= i);
-            if i > 0 {
-                prop_assert!(t.position > tokens[i - 1].position);
-            }
             prop_assert!(t.offset_from <= t.offset_to && t.offset_to <= s.len());
             prop_assert!(s.is_char_boundary(t.offset_from) && s.is_char_boundary(t.offset_to));
         }

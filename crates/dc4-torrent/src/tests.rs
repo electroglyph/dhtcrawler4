@@ -341,7 +341,7 @@ fn cut_paths_show_components_but_not_the_truncated_join() {
     assert!(m.files[0].path.chars().count() <= PATH_MAX_CHARS);
     let joined = comps.join("/");
     let truncated: String = joined.chars().take(PATH_MAX_CHARS).collect();
-    assert!(!seen.iter().any(|s| *s == truncated));
+    assert!(!seen.contains(&truncated));
     assert_eq!(seen.iter().filter(|s| *s == &comp).count(), 40);
 }
 
