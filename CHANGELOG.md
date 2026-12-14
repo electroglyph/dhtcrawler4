@@ -2,6 +2,13 @@
 
 Forked from upstream at `3350799` (2026-09-17, merge of Rust rewrite).
 
+## 0.9.2
+
+- Stop old crawler writers before migration 15. Daily totals now aggregate transactional counter shards. Known torrent observations update each matching row in a single pass.
+- Raise the index container limit to 2 GiB and default to 4096 fetch workers. Keep peer hints for ten minutes to cover retries.
+- Report first and retry fetch outcomes, local lookup throttling and hinted metadata retrieval. Add optional Ubuntu timers for statistics and Docker build cache cleanup.
+- Reuse search results for up to 30 seconds across append-only changes. Invalidate on segment removal or changed delete stamps.
+
 ## 0.9.1
 
 - Fetch workers wait up to three seconds for tracker triage. A bounded background worker owns scrape batches through completion and persists pending-key estimates in bulk. A fetch that finishes early can release its slot while other keys in the batch still receive results.
