@@ -133,8 +133,8 @@ pub const FAIL_MAX_BACKOFF: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A key gives up after this many failed attempts.
 pub const MAX_FETCH_ATTEMPTS: i32 = 2;
 
-/// Row counts are exact up to this many rows. Above it, [`Store::stats`],
-/// [`Store::public_stats`] and [`Store::pending_depth`] report the planner's
+/// Torrent counts are exact up to this many rows. Above it, [`Store::stats`],
+/// and [`Store::public_stats`] report the planner's
 /// estimate (`pg_class.reltuples`) instead of scanning the table.
 pub const EXACT_COUNT_THRESHOLD: i64 = 1_000_000;
 
@@ -348,21 +348,9 @@ enum DailyCounter {
     FetchFailed,
 }
 
-/// Tables whose size may be estimated; a fixed set, so no name is ever
-/// interpolated into SQL.
-#[derive(Debug, Clone, Copy)]
-enum CountedTable {
-    Torrents,
-    Pending,
-}
-
-/// The planner's row estimate for `table`: `pg_class.reltuples`, which is -1
-/// before the first VACUUM or ANALYZE. Readable by every user.
-async fn estimated_rows(pool: &PgPool, table: CountedTable) -> Result<i64> {
-    let sql = match table {
-        CountedTable::Torrents => "SELECT reltuples FROM pg_class WHERE oid = 'torrents'::regclass",
-        CountedTable::Pending => "SELECT reltuples FROM pg_class WHERE oid = 'pending'::regclass",
-    };
+/// The planner's torrent estimate is negative until the first VACUUM or ANALYZE.
+async fn estimated_torrents(pool: &PgPool) -> Result<i64> {
+    let sql = "SELECT reltuples FROM pg_class WHERE oid = 'torrents'::regclass";
     let estimate: f32 = sqlx::query_scalar(sql).fetch_one(pool).await?;
     // `as` saturates at the i64 bounds; the estimate is a whole number.
     #[allow(clippy::cast_possible_truncation)]
@@ -374,7 +362,7 @@ async fn estimated_rows(pool: &PgPool, table: CountedTable) -> Result<i64> {
 /// includes tombstoned rows), because an exact count scans the
 /// table.
 async fn live_torrents(pool: &PgPool) -> Result<i64> {
-    let estimate = estimated_rows(pool, CountedTable::Torrents).await?;
+    let estimate = estimated_torrents(pool).await?;
     if estimate > EXACT_COUNT_THRESHOLD {
         return Ok(estimate);
     }

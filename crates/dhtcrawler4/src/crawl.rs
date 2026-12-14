@@ -480,9 +480,26 @@ async fn snapshot_queue_depth<S: CrawlStore>(store: &S) -> (Option<i64>, Option<
 async fn export_queue_depth<S: CrawlStore>(store: S, every: Duration, stop: CancellationToken) {
     let mut ticker = tokio::time::interval(every.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Run reconciliation outside the admission loop. Skip the immediate first tick.
+    let mut audit = tokio::time::interval(Duration::from_secs(3600));
+    audit.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    audit.tick().await;
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
+            _ = audit.tick() => {
+                if let Some(db) = store.retention_store() {
+                    match db.check_pending_depth().await {
+                        Ok((tracked, actual)) => {
+                            metrics::gauge!("dc4_queue_depth_drift").set((tracked as f64)-(actual as f64));
+                            if tracked != actual {
+                                tracing::error!(tracked, actual, "queue depth drift");
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "queue depth reconciliation failed"),
+                    }
+                }
+            }
             _ = ticker.tick() => {
                 let (depth, pool) = snapshot_queue_depth(&store).await;
                 if let Some(depth) = depth {

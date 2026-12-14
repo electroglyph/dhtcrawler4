@@ -757,7 +757,7 @@ async fn get_by_key_caps_the_path_bytes(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn pending_depth_uses_the_estimate_above_the_threshold(pool: PgPool) {
+async fn pending_depth_ignores_stale_large_and_small_estimates(pool: PgPool) {
     let s = Store::from_pool(pool.clone());
     let keys: Vec<Observation> = (0..10u8).map(|i| obs(key(i), 1)).collect();
     s.observe(&keys, NO_LIMIT).await.unwrap();
@@ -767,7 +767,7 @@ async fn pending_depth_uses_the_estimate_above_the_threshold(pool: PgPool) {
     sqlx::query("ANALYZE pending").execute(&pool).await.unwrap();
     assert_eq!(s.pending_depth().await.unwrap(), 10);
 
-    // A large estimate is returned as is, without counting. (The test role is
+    // A large estimate cannot block admission. (The test role is
     // a superuser, so it can plant one.)
     let big = EXACT_COUNT_THRESHOLD * 5;
     sqlx::query("UPDATE pg_class SET reltuples = $1 WHERE oid = 'pending'::regclass")
@@ -775,9 +775,9 @@ async fn pending_depth_uses_the_estimate_above_the_threshold(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(s.pending_depth().await.unwrap(), big);
-    // ... and it gates observe.
-    let o = s.observe(&[obs(key(50), 1)], big).await.unwrap();
+    assert_eq!(s.pending_depth().await.unwrap(), 10);
+    // The exact depth gates observe even with stale statistics.
+    let o = s.observe(&[obs(key(50), 1)], 10).await.unwrap();
     assert_eq!(o.dropped, 1);
     let o = s.observe(&[obs(key(51), 1)], big + 1).await.unwrap();
     assert_eq!(o.queued, 1);
@@ -3129,4 +3129,46 @@ async fn daily_totals_merge_shards_and_exclude_rollbacks(pool: PgPool) {
             .unwrap(),
         10
     );
+}
+
+#[sqlx::test]
+async fn depth_tracks_rollbacks_upserts_concurrency_and_truncation(pool: PgPool) {
+    let store = Store::from_pool(pool.clone());
+    let input = [obs(key(1), 1), obs(key(2), 1)];
+    let (a, b) = tokio::join!(
+        store.observe(&input, NO_LIMIT),
+        store.observe(&input, NO_LIMIT)
+    );
+    assert_eq!(a.unwrap().queued + b.unwrap().queued, 2);
+    store.give_up(&key(1)).await.unwrap();
+    assert_eq!(store.check_pending_depth().await.unwrap(), (2, 2));
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM pending")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT sum(delta)::bigint FROM pending_depth_shards")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+        0
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(store.pending_depth().await.unwrap(), 2);
+    let more = [obs(key(3), 1)];
+    let (deleted, added) = tokio::join!(
+        store.purge_gave_up(Duration::ZERO),
+        store.observe(&more, NO_LIMIT)
+    );
+    assert_eq!(deleted.unwrap(), 1);
+    assert_eq!(added.unwrap().queued, 1);
+    assert_eq!(store.check_pending_depth().await.unwrap(), (2, 2));
+    sqlx::query("TRUNCATE pending")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(store.check_pending_depth().await.unwrap(), (0, 0));
+    store.observe(&input, NO_LIMIT).await.unwrap();
+    assert_eq!(store.check_pending_depth().await.unwrap(), (2, 2));
 }

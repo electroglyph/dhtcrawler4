@@ -13,11 +13,10 @@ use crate::types::{
     files_to_json,
 };
 use crate::{
-    CountedTable, DailyCounter, EXACT_COUNT_THRESHOLD, FAIL_BASE_BACKOFF, FAIL_MAX_BACKOFF,
-    MAX_CLAIM, MAX_COMPLETE_BATCH, MAX_FETCH_ATTEMPTS, MAX_NAME_CHARS, MAX_OBSERVE_BATCH,
-    MAX_PATH_CHARS, MAX_STORED_FILES, OBSERVE_CHUNK, Result, Store, StoreError, bump_daily,
-    check_key_len, check_len, count_u64, estimated_rows, get, lock_change_shared, lock_keys,
-    prefix, secs, to_i64,
+    DailyCounter, FAIL_BASE_BACKOFF, FAIL_MAX_BACKOFF, MAX_CLAIM, MAX_COMPLETE_BATCH,
+    MAX_FETCH_ATTEMPTS, MAX_NAME_CHARS, MAX_OBSERVE_BATCH, MAX_PATH_CHARS, MAX_STORED_FILES,
+    OBSERVE_CHUNK, Result, Store, StoreError, bump_daily, check_key_len, check_len, count_u64, get,
+    lock_change_shared, lock_keys, prefix, secs, to_i64,
 };
 
 /// Bumps `seen_count` of live torrents stored under the given DHT keys.
@@ -362,6 +361,15 @@ impl Store {
     /// Duplicate keys in the batch are merged (a key is a priority key if any
     /// of its entries is); entries with 0 sightings are ignored.
     pub async fn observe(&self, batch: &[Observation], max_pending: i64) -> Result<ObserveOutcome> {
+        Ok(self.observe_with_gate(batch, max_pending).await?.0)
+    }
+
+    /// Also return the pre-write sampling gate so admission can reuse the same snapshot.
+    pub async fn observe_with_gate(
+        &self,
+        batch: &[Observation],
+        max_pending: i64,
+    ) -> Result<(ObserveOutcome, bool)> {
         // Sorted, so concurrent batches lock rows in the same order.
         let mut merged: BTreeMap<[u8; 20], (i64, bool)> = BTreeMap::new();
         for o in batch {
@@ -374,7 +382,7 @@ impl Store {
         }
         let mut out = ObserveOutcome::default();
         if merged.is_empty() {
-            return Ok(out);
+            return Ok((out, self.pending_depth().await? >= max_pending));
         }
         if merged.len() > MAX_OBSERVE_BATCH {
             return Err(StoreError::Invalid(format!(
@@ -385,7 +393,7 @@ impl Store {
         // Read before the transaction starts, so the change lock is never held
         // while the queue is counted.
         let hard_cap = max_pending.saturating_mul(2);
-        let depth = self.pending_depth_up_to(hard_cap).await?;
+        let depth = self.pending_depth().await?;
         let gate = if depth >= hard_cap {
             QueueGate::Closed
         } else if depth >= max_pending {
@@ -417,7 +425,7 @@ impl Store {
         )
         .await?;
         tx.commit().await?;
-        Ok(out)
+        Ok((out, depth >= max_pending))
     }
 
     /// Leases up to `n` due queue items for `lease`. Items whose lease expires
@@ -546,52 +554,28 @@ impl Store {
         Ok(n.rows_affected() as usize)
     }
 
-    /// Rows in `pending`, including keys that gave up: exact up to
-    /// [`EXACT_COUNT_THRESHOLD`]. When the planner estimates more rows than
-    /// that, the estimate (`pg_class.reltuples`) is returned without counting.
-    /// When the estimate is stale and low, the count stops at the threshold
-    /// plus one.
+    /// Exact queue cardinality, including gave-up keys until purged.
     pub async fn pending_depth(&self) -> Result<i64> {
-        let estimate = estimated_rows(&self.pool, CountedTable::Pending).await?;
-        if estimate > EXACT_COUNT_THRESHOLD {
-            return Ok(estimate);
-        }
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM pending LIMIT $1) p")
-            .bind(EXACT_COUNT_THRESHOLD.saturating_add(1))
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(if n > EXACT_COUNT_THRESHOLD {
-            n.max(estimate)
-        } else {
-            n
-        })
+        Ok(
+            sqlx::query_scalar("SELECT coalesce(sum(delta),0)::bigint FROM pending_depth_shards")
+                .fetch_one(&self.pool)
+                .await?,
+        )
     }
 
-    /// Whether [`Store::pending_depth`] is at least `max_pending`, without
-    /// counting rows that cannot change the answer.
+    /// Compare in one statement so concurrent commits cannot produce a false alarm.
+    pub async fn check_pending_depth(&self) -> Result<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT coalesce(sum(delta),0)::bigint, (SELECT count(*) FROM pending)
+            FROM pending_depth_shards",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     #[cfg(test)]
     pub(crate) async fn pending_depth_reaches(&self, max_pending: i64) -> Result<bool> {
-        Ok(self.pending_depth_up_to(max_pending).await? >= max_pending)
-    }
-
-    async fn pending_depth_up_to(&self, max_pending: i64) -> Result<i64> {
-        if max_pending <= 0 {
-            return Ok(0);
-        }
-        let estimate = estimated_rows(&self.pool, CountedTable::Pending).await?;
-        if estimate > EXACT_COUNT_THRESHOLD {
-            return Ok(estimate);
-        }
-        // The estimate is small (possibly stale after a bulk load without
-        // ANALYZE), so count exactly instead of trusting it: a stale-small
-        // estimate with a huge real depth must not read as room. This scan
-        // stops at `max_pending` rows; it only runs when `max_pending`
-        // exceeds the threshold cap, i.e. on unusually large queue caps.
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM pending LIMIT $1) p")
-            .bind(max_pending)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(n)
+        Ok(self.pending_depth().await? >= max_pending)
     }
 
     /// Stores a fetched torrent and removes its queue row, in one transaction.

@@ -27,6 +27,21 @@ pub trait CrawlStore: Clone + Send + Sync + 'static {
         batch: &[Observation],
         max_pending: i64,
     ) -> impl Future<Output = Result<ObserveOutcome>> + Send;
+    /// Reuse the exact gate when provided by the database.
+    fn observe_with_gate(
+        &self,
+        batch: &[Observation],
+        max_pending: i64,
+    ) -> impl Future<Output = Result<(ObserveOutcome, Option<bool>)>> + Send {
+        async move {
+            let shed = self
+                .pending_depth()
+                .await
+                .ok()
+                .map(|depth| depth >= max_pending);
+            Ok((self.observe(batch, max_pending).await?, shed))
+        }
+    }
     /// See [`Store::claim`].
     fn claim(
         &self,
@@ -217,6 +232,16 @@ impl CrawlStore for Store {
         max_pending: i64,
     ) -> impl Future<Output = Result<ObserveOutcome>> + Send {
         Store::observe(self, batch, max_pending)
+    }
+
+    async fn observe_with_gate(
+        &self,
+        batch: &[Observation],
+        max_pending: i64,
+    ) -> Result<(ObserveOutcome, Option<bool>)> {
+        Store::observe_with_gate(self, batch, max_pending)
+            .await
+            .map(|(out, shed)| (out, Some(shed)))
     }
 
     fn claim(

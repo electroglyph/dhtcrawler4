@@ -837,11 +837,7 @@ impl<S: CrawlStore> Admission<S> {
         self
     }
 
-    pub async fn flush(
-        &mut self,
-        cancel: Option<&CancellationToken>,
-        deadline: Option<Instant>,
-    ) -> Result<ObserveOutcome, FlushStopped> {
+    async fn refresh_shedding(&mut self) {
         // Refresh the early-shed flag even for empty batches: an engaged
         // shed starves the batch, so gating the poll on batch work would
         // latch the shed on forever. The flag mirrors the store's
@@ -853,6 +849,13 @@ impl<S: CrawlStore> Admission<S> {
                 "reading queue depth failed; keeping the shed flag"
             ),
         }
+    }
+
+    pub async fn flush(
+        &mut self,
+        cancel: Option<&CancellationToken>,
+        deadline: Option<Instant>,
+    ) -> Result<ObserveOutcome, FlushStopped> {
         let observations: Vec<_> = lock(&self.seed_announced)
             .iter()
             .map(|(&key, &time)| (key, time))
@@ -893,10 +896,12 @@ impl<S: CrawlStore> Admission<S> {
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             self.batch.clear();
+            self.refresh_shedding().await;
             return Ok(ObserveOutcome::default());
         }
         if self.batch.is_empty() {
             self.single_sighting_admits = 0;
+            self.refresh_shedding().await;
             return Ok(ObserveOutcome::default());
         }
         // Seed announces are strong evidence (§4a): they shorten (never
@@ -904,13 +909,17 @@ impl<S: CrawlStore> Admission<S> {
         self.gate_removals(&seeds).await;
         if self.batch.is_empty() {
             self.single_sighting_admits = 0;
+            self.refresh_shedding().await;
             return Ok(ObserveOutcome::default());
         }
         let batch = self.observations();
         let mut delay = self.tuning.retry_base;
         loop {
-            match self.store.observe(&batch, self.max_pending).await {
-                Ok(outcome) => {
+            match self.store.observe_with_gate(&batch, self.max_pending).await {
+                Ok((outcome, shed)) => {
+                    if let Some(shed) = shed {
+                        self.shed_sampler = shed;
+                    }
                     let now = Instant::now();
                     let mut rotated = false;
                     let mut hints = lock(&self.hints);

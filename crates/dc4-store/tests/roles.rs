@@ -274,6 +274,8 @@ async fn roles_have_least_privilege() {
     .await;
     must_deny(&web, "SELECT * FROM audit_log").await;
     must_deny(&web, "SELECT * FROM stats_daily_shards").await;
+    must_deny(&web, "SELECT * FROM pending_depth_shards").await;
+    must_deny(&crawler, "UPDATE pending_depth_shards SET delta=0").await;
     must_deny(
         &web,
         "INSERT INTO stats_daily_shards (day) VALUES (current_date - 100)",
