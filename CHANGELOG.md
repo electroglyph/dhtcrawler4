@@ -2,6 +2,11 @@
 
 Forked from upstream at `3350799` (2026-09-17, merge of Rust rewrite).
 
+## 0.10.1
+
+- Resolve workspace Clippy warnings under the pinned Rust toolchain. Use checked packet reads, share tracker header parsing and consolidate decimal encoding.
+- No new migrations or configuration changes since 0.10.0.
+
 ## 0.10.0
 
 - Track pending queue depth in transactional counters. Admission and monitoring can read the total without repeatedly scanning the queue.
