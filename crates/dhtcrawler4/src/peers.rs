@@ -188,7 +188,8 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_keys_on_endpoints() {        let f = PeerFilter {
+    fn test_filter_keys_on_endpoints() {
+        let f = PeerFilter {
             allow_private: true,
             by_endpoint: true,
         };

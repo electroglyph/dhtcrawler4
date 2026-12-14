@@ -530,7 +530,8 @@ mod tests {
             .drop_packet(DropReason::ThrottledBudgetFetch);
         c.family(Family::V4)
             .drop_packet(DropReason::ThrottledBudgetScrape);
-        c.family(Family::V4).drop_packet(DropReason::ThrottledBudgetMain);
+        c.family(Family::V4)
+            .drop_packet(DropReason::ThrottledBudgetMain);
         let s = c.snapshot();
         assert_eq!(s.v4.dropped.throttled_budget_fetch, 1);
         assert_eq!(s.v4.dropped.throttled_budget_scrape, 1);
@@ -540,7 +541,8 @@ mod tests {
     }
 
     #[test]
-    fn method_labels() {        let c = MethodCounters::default();
+    fn method_labels() {
+        let c = MethodCounters::default();
         c.count(&Method::Ping);
         c.count(&Method::GetPeers {
             info_hash: dc4_core::DhtKey([0; 20]),

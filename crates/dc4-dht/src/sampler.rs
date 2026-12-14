@@ -1503,10 +1503,7 @@ mod tests {
             ring2.index.contains(&mk(0)),
             "re-offered hot entry survives eviction"
         );
-        assert!(
-            !ring2.index.contains(&mk(1)),
-            "stalest entry evicts first"
-        );
+        assert!(!ring2.index.contains(&mk(1)), "stalest entry evicts first");
         // Non-verdicts leave the entry alone.
         ring.note(b, None);
         ring.note(b, None);

@@ -327,8 +327,8 @@ mod tests {
             req.as_slice(),
             unhex(concat!(
                 "0000041727101980", // magic 0x41727101980
-                "00000000", // action: connect
-                "04030201", // txn
+                "00000000",         // action: connect
+                "04030201",         // txn
             ))
             .as_slice()
         );
@@ -344,9 +344,9 @@ mod tests {
         assert_eq!(
             req,
             unhex(concat!(
-                "0102030405060708", // connection id
-                "00000002", // action: scrape
-                "0a0b0c0d", // txn
+                "0102030405060708",                         // connection id
+                "00000002",                                 // action: scrape
+                "0a0b0c0d",                                 // txn
                 "000102030405060708090a0b0c0d0e0f10111213", // key 1
                 "1415161718191a1b1c1d1e1f2021222324252627", // key 2
             ))
@@ -366,16 +366,16 @@ mod tests {
         assert_eq!(
             &req[..88],
             unhex(concat!(
-                "0102030405060708", // connection id
-                "00000001", // action: announce
-                "0a0b0c0d", // txn
+                "0102030405060708",                         // connection id
+                "00000001",                                 // action: announce
+                "0a0b0c0d",                                 // txn
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // infohash
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", // peer id
-                "0000000000000000", // downloaded
-                "0000000000000001", // left: leecher, never 0 (seeder)
-                "0000000000000000", // uploaded
-                "00000002", // event: started
-                "00000000", // ip: default
+                "0000000000000000",                         // downloaded
+                "0000000000000001",                         // left: leecher, never 0 (seeder)
+                "0000000000000000",                         // uploaded
+                "00000002",                                 // event: started
+                "00000000",                                 // ip: default
             ))
             .as_slice()
         );
@@ -383,16 +383,16 @@ mod tests {
             &req[92..],
             unhex(concat!(
                 "000000c8", // num_want: 200
-                "1ae1", // port: 6881
-                "0000", // extensions
+                "1ae1",     // port: 6881
+                "0000",     // extensions
             ))
             .as_slice()
         );
 
         // Connect reply: action 0, txn, connection id.
         let reply = unhex(concat!(
-            "00000000", // action: connect
-            "0a0b0c0d", // txn
+            "00000000",         // action: connect
+            "0a0b0c0d",         // txn
             "0102030405060708", // connection id
         ));
         assert_eq!(decode_connect(&reply), Some(0x0102_0304_0506_0708));

@@ -1152,9 +1152,7 @@ async fn sample_replies_are_capped_and_checked() {
 /// answering every query so the querier keeps talking: samples get a
 /// one-key reply (keeps a live-ring entry alive), everything else a plain
 /// response. Returns the counter and the responder task.
-fn counting_responder(
-    client: RawClient,
-) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+fn counting_responder(client: RawClient) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let count = Arc::new(AtomicUsize::new(0));
     let id = client.id;
     let counted = Arc::clone(&count);
@@ -1326,9 +1324,11 @@ async fn sampler_share_zero_samples_only_frontier() {
         frontier.call(to, Method::Ping).await;
         let (live_count, live_task) = counting_responder(live);
         let (frontier_count, frontier_task) = counting_responder(frontier);
-        wait_until("frontier samples to arrive", Duration::from_secs(15), || {
-            frontier_count.load(Ordering::Relaxed) >= 1
-        })
+        wait_until(
+            "frontier samples to arrive",
+            Duration::from_secs(15),
+            || frontier_count.load(Ordering::Relaxed) >= 1,
+        )
         .await;
         sleep(Duration::from_secs(2)).await;
         assert!(
