@@ -290,6 +290,68 @@ impl Lookup {
         out
     }
 
+    /// Within the same K-nearest window, prefer dispatchable addresses in
+    /// XOR order. If all are busy, queue one host per regular round so
+    /// unrelated keys get a turn. The final sweep still covers every
+    /// eligible member because it cannot defer work to a later round.
+    /// Local contention never reports a routing-table failure.
+    fn pick_fetch(&mut self, n: usize, inner: &Inner, deadline: Instant) -> Vec<CompactNode> {
+        let now = Instant::now();
+        let max_wait = inner
+            .cfg
+            .tuning
+            .max_send_wait
+            .min(deadline.saturating_duration_since(now));
+        let mut ready = Vec::new();
+        let mut earliest = None;
+        let mut in_flight = false;
+        let mut blocked = false;
+        let shared = lock(&inner.shared);
+        for (i, c) in self
+            .cands
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, c)| c.state != CandState::Failed)
+            .take(K)
+        {
+            in_flight |= c.state == CandState::InFlight;
+            if c.state != CandState::Fresh {
+                continue;
+            }
+            match shared.fetch_delay(&c.node.addr, now) {
+                Some(d) if d.is_zero() || (n == K && d <= max_wait) => {
+                    c.state = CandState::InFlight;
+                    ready.push(c.node);
+                    if ready.len() == n {
+                        break;
+                    }
+                }
+                Some(d) if d <= max_wait => {
+                    if earliest.is_none_or(|(best, _)| d < best) {
+                        earliest = Some((d, i));
+                    }
+                }
+                _ => blocked = true,
+            }
+        }
+        drop(shared);
+        if ready.is_empty() && !in_flight {
+            if let Some((_, i)) = earliest {
+                if let Some(c) = self.cands.get_mut(i) {
+                    c.state = CandState::InFlight;
+                    ready.push(c.node);
+                }
+            } else if blocked {
+                self.throttled = true;
+                inner
+                    .counters
+                    .family(self.family)
+                    .drop_packet(crate::stats::DropReason::ThrottledSpacing);
+            }
+        }
+        ready
+    }
+
     /// Records a reply. Returns true if it revealed a node closer than `best_before`.
     fn complete(
         &mut self,
@@ -436,6 +498,7 @@ async fn ask(
     node: CompactNode,
     kind: Kind,
     target: NodeId,
+    deadline: Instant,
 ) -> (SocketAddr, Result<Response, QueryError>) {
     // The budget dispatch is load-bearing (see `Kind::budget`): scrape and
     // fetch share the `scrape=1` wire shape but must never share a bucket.
@@ -449,7 +512,7 @@ async fn ask(
         }
         Budget::Fetch => {
             inner
-                .query_fetch(sock, node.addr, method, Some(node.id))
+                .query_fetch(sock, node.addr, method, Some(node.id), deadline)
                 .await
         }
     };
@@ -505,7 +568,12 @@ async fn run(
         if Instant::now() >= deadline || inner.cancel.is_cancelled() {
             break;
         }
-        let batch = lookup.pick(if final_sweep { K } else { ALPHA });
+        let width = if final_sweep { K } else { ALPHA };
+        let batch = if kind == Kind::FetchPeers {
+            lookup.pick_fetch(width, inner, deadline)
+        } else {
+            lookup.pick(width)
+        };
         if batch.is_empty() {
             // Nothing left to ask; late replies may still add candidates.
             let next = tokio::select! {
@@ -529,7 +597,7 @@ async fn run(
         // linear scan beats hashing a fresh set every round.
         let mut waiting = batch.len();
         for node in &batch {
-            in_flight.push(ask(inner, sock, *node, kind, target));
+            in_flight.push(ask(inner, sock, *node, kind, target, deadline));
         }
         let slow_at = after(Instant::now(), tuning.query_slow_after).min(deadline);
         let mut answered = 0usize;

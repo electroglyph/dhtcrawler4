@@ -251,6 +251,31 @@ impl QuerySpacing {
         }
     }
 
+    /// Read-only estimate of the next legal send. Never promotes an LRU
+    /// entry, evicts another address or reserves future capacity.
+    pub(crate) fn preview(
+        &self,
+        to: &SocketAddr,
+        now: Instant,
+    ) -> Option<(AddrKey, Duration, Duration)> {
+        let key = self.policy.host_key(to);
+        let known = self.next_free.peek(&key);
+        if known.is_none()
+            && self.next_free.len() == self.next_free.cap().get()
+            && self
+                .next_free
+                .peek_lru()
+                .is_some_and(|(_, free)| *free > now)
+        {
+            return None;
+        }
+        Some((
+            key,
+            known.map_or(Duration::ZERO, |t| t.saturating_duration_since(now)),
+            self.spacing,
+        ))
+    }
+
     /// Reserves a send slot for a query to `to` and returns how long to wait
     /// before sending. Returns `None`, reserving nothing, when the wait would
     /// exceed `max_wait` or the map is full of entries still in force.

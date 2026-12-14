@@ -5,6 +5,8 @@
 //! `SocketNode::state` locks at once; `shared`, the budgets and the sampler
 //! frontiers are taken alone.
 
+mod fetch_queue;
+
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -128,6 +130,7 @@ pub(crate) struct Shared {
     pub(crate) store: PeerStore,
     pub(crate) inbound: InboundLimiter,
     pub(crate) spacing: QuerySpacing,
+    fetch_queues: fetch_queue::Queues,
 }
 
 pub(crate) struct Inner {
@@ -379,6 +382,7 @@ impl Inner {
             store: PeerStore::new(tuning.peer_ttl).with_policy(policy),
             inbound: InboundLimiter::new(tuning.inbound_rate, tuning.inbound_burst, policy),
             spacing: QuerySpacing::new(tuning.per_address_query_spacing, policy),
+            fetch_queues: fetch_queue::Queues::default(),
         };
         let budget = TokenBucket::new(cfg.max_packets_per_sec, cfg.max_packets_per_sec, now);
         let scrape_budget =
@@ -901,17 +905,14 @@ impl Inner {
         }
     }
 
-    /// [`query`](Self::query) for fetch traversals: identical
-    /// to [`query_scrape`](Self::query_scrape) — same per-address spacing,
-    /// same lenient scrape per-RPC timeout — but charging the dedicated
-    /// fetch bucket instead of the scrape bucket.
-    /// Lock order stays `spacing → budget`, as in [`query_gated`](Self::query_gated).
+    /// Fetch traversals share address spacing but use the fetch bucket.
     pub(crate) async fn query_fetch(
         &self,
         sock: &SocketNode,
         addr: SocketAddr,
         method: Method,
         expect: Option<NodeId>,
+        traversal_deadline: Instant,
     ) -> Result<Response, QueryError> {
         let addr = normalize_addr(addr);
         let tuning = &self.cfg.tuning;
@@ -919,33 +920,7 @@ impl Inner {
         if !self.may_contact(sock.family, &addr) {
             return Err(QueryError::Filtered);
         }
-        if self.cancel.is_cancelled() {
-            return Err(QueryError::Cancelled);
-        }
-        let spacing =
-            lock(&self.shared)
-                .spacing
-                .reserve(&addr, Instant::now(), tuning.max_send_wait);
-        let Some(wait) = spacing else {
-            counters.drop_packet(DropReason::ThrottledSpacing);
-            return Err(QueryError::Throttled);
-        };
-        let waited_from = Instant::now();
-        if !wait.is_zero() && !self.sleep(wait).await {
-            lock(&self.shared).spacing.release(&addr, Instant::now());
-            return Err(QueryError::Cancelled);
-        }
-        // Spacing and the send budget share one `max_send_wait`: the budget
-        // wait only gets the remainder instead of a second full bound.
-        let remaining = remaining_budget(tuning.max_send_wait, waited_from.elapsed());
-        if !self.acquire_fetch_budget(remaining).await {
-            lock(&self.shared).spacing.release(&addr, Instant::now());
-            if self.cancel.is_cancelled() {
-                return Err(QueryError::Cancelled);
-            }
-            counters.drop_packet(DropReason::ThrottledBudgetFetch);
-            return Err(QueryError::Throttled);
-        }
+        self.fetch_slot(sock, addr, traversal_deadline).await?;
         let now = Instant::now();
         let (tx, rx) = oneshot::channel();
         let deadline = after(now, tuning.scrape_query_timeout);
@@ -991,7 +966,13 @@ impl Inner {
                 return Err(QueryError::Send);
             }
         };
-        if sock.socket.send_to(&packet, addr).await.is_err() {
+        if self.cancel.is_cancelled() || Instant::now() >= traversal_deadline {
+            lock(&sock.state).txns.remove(tid, &addr);
+            lock(&self.fetch_budget).refund(1);
+            lock(&self.shared).spacing.release(&addr, Instant::now());
+            return Err(QueryError::Cancelled);
+        }
+        if sock.socket.try_send_to(&packet, addr).is_err() {
             lock(&sock.state).txns.remove(tid, &addr);
             lock(&self.fetch_budget).refund(1);
             lock(&self.shared).spacing.release(&addr, Instant::now());
@@ -1940,7 +1921,7 @@ mod tests {
             cfg.tuning.limits_by_endpoint = true;
             cfg.scrape_packets_per_sec = scrape;
             cfg.fetch_packets_per_sec = fetch;
-            // Cross-direction calls miss (TEST-NET target) and must fail
+            // Cross-direction calls miss (silent loopback target) and must fail
             // fast on timeout, not hang the test. A 1 ms send-wait keeps
             // the drained direction throttled (no refill can land in 1 ms)
             // while a full bucket still acquires instantly.
@@ -1955,6 +1936,8 @@ mod tests {
             let mut b = lock(bucket);
             while b.try_acquire(now) {}
         }
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let ping = || Method::Ping;
         // Drained fetch: fetch throttles fast, scrape sails past its own
         // (full) budget and only then misses on the network. Distinct
@@ -1963,30 +1946,52 @@ mod tests {
         let inner = node_with(10, 10).await;
         drain(&inner.fetch_budget).await;
         let sock = inner.socket(Family::V4).unwrap().clone();
-        let r = inner.query_fetch(&sock, addr(9), ping(), None).await;
+        let r = inner
+            .query_fetch(
+                &sock,
+                first.local_addr().unwrap(),
+                ping(),
+                None,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await;
         assert!(
             matches!(r, Err(QueryError::Throttled)),
             "drained fetch budget must throttle query_fetch, got {r:?}"
         );
-        let r = inner.query_scrape(&sock, addr(10), ping(), None).await;
+        let r = inner
+            .query_scrape(&sock, second.local_addr().unwrap(), ping(), None)
+            .await;
         assert!(
             !matches!(r, Err(QueryError::Throttled)),
             "full scrape budget must let query_scrape past, got {r:?}"
         );
+        assert_eq!(r, Err(QueryError::Timeout));
         // Drained scrape: mirror image.
         let inner = node_with(10, 10).await;
         drain(&inner.scrape_budget).await;
         let sock = inner.socket(Family::V4).unwrap().clone();
-        let r = inner.query_scrape(&sock, addr(9), ping(), None).await;
+        let r = inner
+            .query_scrape(&sock, first.local_addr().unwrap(), ping(), None)
+            .await;
         assert!(
             matches!(r, Err(QueryError::Throttled)),
             "drained scrape budget must throttle query_scrape, got {r:?}"
         );
-        let r = inner.query_fetch(&sock, addr(10), ping(), None).await;
+        let r = inner
+            .query_fetch(
+                &sock,
+                second.local_addr().unwrap(),
+                ping(),
+                None,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await;
         assert!(
             !matches!(r, Err(QueryError::Throttled)),
             "full fetch budget must let query_fetch past, got {r:?}"
         );
+        assert_eq!(r, Err(QueryError::Timeout));
     }
 
     #[tokio::test]
@@ -2078,3 +2083,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod capacity_replay;
