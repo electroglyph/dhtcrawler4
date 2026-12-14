@@ -2,6 +2,14 @@
 
 Forked from upstream at `3350799` (2026-09-17, merge of Rust rewrite).
 
+## 0.10.0
+
+- Track pending queue depth in transactional counters. Admission and monitoring can read the total without repeatedly scanning the queue.
+- Queue competing DHT fetches fairly across identities when a host is temporarily busy. Existing packet budgets and lookup deadlines still apply.
+- Combine up to eight workers' failure batches in one transaction. Check ownership after locking, isolate stale claims and bound database waits.
+- Store the index feed's metadata byte count when names or file lists change. Existing checkpoints remain valid.
+- **Upgrade** with migrations 16 and 18 before starting the new services. Allow time and disk space for a resumable catalog backfill. [Upgrade instructions](README.md#upgrade-from-092-to-0100-docker)
+
 ## 0.9.2
 
 - Stop old crawler writers before migration 15. Daily totals now aggregate transactional counter shards. Known torrent observations update each matching row in a single pass.

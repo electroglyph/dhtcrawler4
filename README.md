@@ -615,6 +615,37 @@ directory holding `docker-compose.yml`. The build context (`..`) and the
 `./secrets` mounts only resolve from there, so `cd ~/dhtcrawler4/deploy`
 first and stay there.
 
+### Upgrade from 0.9.2 to 0.10.0 (Docker)
+
+Back up PostgreSQL and check free space before upgrading. Migration 16
+briefly blocks queue writes while it counts pending rows. Migration 18
+writes a byte count to every existing torrent in batches of 512 rows.
+Allow space for updated rows and PostgreSQL write-ahead logs. The migration
+numbers intentionally skip 17. No configuration change or index rebuild
+is required.
+
+With the database running, build the shared image and stop the old services.
+Run each command only after the preceding one succeeds.
+
+```sh
+docker compose build crawl
+docker compose stop crawl index web
+docker compose run --rm --no-deps migrate
+docker compose up -d --no-build
+docker compose ps
+```
+
+If the backfill stops, fix the reported error and repeat the migration
+command before starting services. Completed batches survive a restart.
+On native installations, stop the same services, run `dhtcrawler4 migrate`
+as the database owner with the new binary, then restart the updated services.
+
+The crawler compares its counters with the full queue once an hour.
+Investigate a nonzero `dc4_queue_depth_drift` or a `queue depth drift` log
+entry. The `dc4_failure_group_keys` histogram shows how many keys the writer
+groups together. Compare verified fetches, CPU, queue age and database
+latency over comparable 24-hour periods before changing concurrency.
+
 ### Upgrade daily statistics to migration 15 (Docker)
 
 Stop all old crawler writers before applying migration 15. It keeps historical
