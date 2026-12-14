@@ -155,7 +155,7 @@ RETURNING gave_up";
 /// [`Store::fail_batch`]: one transaction for many keys. The backoff math is
 /// identical to `FAIL_SQL`; matched keys come back for the daily count.
 /// Already-gave-up rows are skipped, as in `FAIL_SQL`.
-const FAIL_BATCH_SQL: &str = "UPDATE pending SET attempts = attempts + 1, last_attempt_at = now(), lease_until = NULL, next_attempt_at = now() + least(make_interval(secs => $2) * power(2, least(attempts, 30)), make_interval(secs => $3)), gave_up = attempts + 1 >= $4 WHERE dht_key = ANY($1::bytea[]) AND NOT gave_up RETURNING dht_key";
+const FAIL_BATCH_SQL: &str = "UPDATE pending SET attempts = attempts + 1, last_attempt_at = now(), lease_until = NULL, next_attempt_at = now() + least(make_interval(secs => $2) * power(2, least(attempts, 30)), make_interval(secs => $3)), gave_up = attempts + 1 >= $4 WHERE dht_key = ANY($1::bytea[]) AND NOT gave_up";
 
 /// [`Store::give_up_batch`]: one transaction for many keys.
 /// Already-gave-up rows are skipped, as in `GIVE_UP_SQL`.
@@ -321,23 +321,33 @@ impl Store {
         let Some(claims) = &self.claims else {
             return Ok(());
         };
+        if keys.is_empty() {
+            return Ok(());
+        }
         let raw: Vec<_> = keys.iter().map(|k| k.as_bytes().as_slice()).collect();
         let tokens: Vec<_> = keys
             .iter()
             .map(|k| claims.get(k).copied().ok_or(StoreError::LostClaim))
             .collect::<Result<_>>()?;
-        let found = sqlx::query(
-            "SELECT p.dht_key FROM pending p
-             JOIN unnest($1::bytea[], $2::bigint[]) c(k, token)
-               ON p.dht_key = c.k AND p.claim_token = c.token
-             WHERE NOT p.gave_up AND p.lease_until > clock_timestamp()
-             ORDER BY p.dht_key FOR UPDATE OF p",
+        // Test expiry after every lock has been acquired. A blocked row
+        // can otherwise outlive its lease between the filter and FOR UPDATE.
+        let valid: bool = sqlx::query_scalar(
+            "WITH locked AS MATERIALIZED (
+               SELECT p.lease_until FROM pending p
+               JOIN unnest($1::bytea[], $2::bigint[]) c(k, token)
+                 ON p.dht_key = c.k AND p.claim_token = c.token
+               WHERE NOT p.gave_up
+               ORDER BY p.dht_key FOR UPDATE OF p
+             )
+             SELECT count(lease_until) = cardinality($1::bytea[])
+                 AND coalesce(min(lease_until) > clock_timestamp(), false)
+             FROM locked",
         )
         .bind(raw)
         .bind(tokens)
-        .fetch_all(conn)
+        .fetch_one(conn)
         .await?;
-        if found.len() != keys.len() {
+        if !valid {
             return Err(StoreError::LostClaim);
         }
         Ok(())
@@ -989,18 +999,22 @@ impl Store {
         distinct.dedup();
         let raw: Vec<&[u8]> = distinct.iter().map(|k| k.as_bytes().as_slice()).collect();
         let mut tx = self.pool.begin().await?;
+        // A single blocked row must not hold up every failure writer.
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(&mut *tx)
+            .await?;
         self.lock_claims(&mut tx, &distinct).await?;
         let rows = sqlx::query(FAIL_BATCH_SQL)
             .bind(&raw)
             .bind(secs(FAIL_BASE_BACKOFF))
             .bind(secs(FAIL_MAX_BACKOFF))
             .bind(MAX_FETCH_ATTEMPTS)
-            .fetch_all(&mut *tx)
+            .execute(&mut *tx)
             .await?;
         bump_daily(
             &mut tx,
             DailyCounter::FetchFailed,
-            i64::try_from(rows.len()).unwrap_or(i64::MAX),
+            i64::try_from(rows.rows_affected()).unwrap_or(i64::MAX),
         )
         .await?;
         tx.commit().await?;

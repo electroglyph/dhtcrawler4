@@ -211,7 +211,7 @@ impl Crawler {
         let admission_stop = CancellationToken::new();
         let admission_task = tokio::spawn(admission.run(rx, dht.clone(), admission_stop.clone()));
 
-        let fetcher = Arc::new(Fetcher::new(
+        let mut fetcher = Fetcher::new(
             store.clone(),
             dht.clone(),
             opts.filter,
@@ -219,8 +219,10 @@ impl Crawler {
             opts.limits,
             opts.fetch,
             tracker.clone(),
-        ));
+        );
         let mut workers = JoinSet::new();
+        fetcher.start_completion_writer(&mut workers);
+        let fetcher = Arc::new(fetcher);
         // One bulk claim per 512 keys instead of one 8-key scan per worker:
         // the claimer feeds batches over a bounded channel (256 batches =
         // 2048 keys) and a full channel backpressures it. The claimer joins

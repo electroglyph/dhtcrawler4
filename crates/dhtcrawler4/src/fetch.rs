@@ -14,9 +14,11 @@
 //!    budget, all within 45 s — high-estimate keys get one second lookup
 //!    when the first drains before giving up;
 //! 4. verifies and parses the metadata;
-//! 5. records successes in one transaction and failures and give-ups in one
-//!    each (`complete_batch`, `fail_batch`, `give_up_batch`), falling back
-//!    to one key at a time when a batch is rejected.
+//! 5. sends failed attempts to the shared PostgreSQL writer and retains
+//!    the renewal guard through its acknowledgement. Successful metadata
+//!    and permanent rejections commit separately.
+
+mod failures;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -177,12 +179,14 @@ pub fn est_bucket(est: Option<u32>) -> &'static str {
 /// The claim channel's receiving end, shared by every fetch worker. The
 /// mutex serialises only the handoff: a worker holds it while waiting for
 /// the next batch, never while fetching or storing.
-pub type ClaimRx = std::sync::Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<PendingItem>>>>;
+pub type ClaimRx = std::sync::Arc<tokio::sync::Mutex<mpsc::Receiver<ClaimBatch>>>;
+/// Batch and a conservative deadline measured before the first claim.
+pub type ClaimBatch = (Vec<PendingItem>, Instant);
 
 /// The claim channel from the single claimer to the workers
 /// ([`CLAIM_CHAN_BATCHES`] batches). Senders backpressure when it is full;
 /// receivers see `None` once the claimer is gone and it is drained.
-pub fn claim_channel() -> (mpsc::Sender<Vec<PendingItem>>, ClaimRx) {
+pub fn claim_channel() -> (mpsc::Sender<ClaimBatch>, ClaimRx) {
     let (tx, rx) = mpsc::channel(CLAIM_CHAN_BATCHES);
     (tx, std::sync::Arc::new(tokio::sync::Mutex::new(rx)))
 }
@@ -191,7 +195,7 @@ pub fn claim_channel() -> (mpsc::Sender<Vec<PendingItem>>, ClaimRx) {
 /// `len()` (only the receiver does), but `max_capacity() - capacity()` is
 /// the same number; a racing `send` moves it by ±1 at most, immaterial for
 /// a depth gauge.
-fn claim_chan_depth(tx: &mpsc::Sender<Vec<PendingItem>>) -> usize {
+fn claim_chan_depth(tx: &mpsc::Sender<ClaimBatch>) -> usize {
     tx.max_capacity().saturating_sub(tx.capacity())
 }
 
@@ -750,6 +754,7 @@ enum Obtained {
 #[derive(Clone)]
 pub struct Fetcher<S, P> {
     store: S,
+    failures: Option<failures::Writer>,
     peers: P,
     filter: PeerFilter,
     hints: SharedHints,
@@ -814,6 +819,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         };
         Self {
             store,
+            failures: None,
             peers,
             filter,
             hints,
@@ -825,6 +831,12 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
             max_metadata: limits.max_metadata_bytes,
             tuning,
             tracker,
+        }
+    }
+
+    pub(crate) fn start_completion_writer(&mut self, tasks: &mut tokio::task::JoinSet<()>) {
+        if let Some(store) = self.store.retention_store() {
+            self.failures = Some(failures::Writer::start(store.clone(), tasks));
         }
     }
 
@@ -1283,7 +1295,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
     /// dispense onward, unchanged.
     pub async fn run_claimer(
         self: Arc<Self>,
-        tx: mpsc::Sender<Vec<PendingItem>>,
+        tx: mpsc::Sender<ClaimBatch>,
         stop: CancellationToken,
     ) {
         self.run_storage_claimer(
@@ -1319,7 +1331,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
 
     pub(crate) async fn run_storage_claimer(
         self: Arc<Self>,
-        tx: mpsc::Sender<Vec<PendingItem>>,
+        tx: mpsc::Sender<ClaimBatch>,
         stop: CancellationToken,
         paused: Arc<std::sync::atomic::AtomicBool>,
     ) {
@@ -1337,6 +1349,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                 }
             }
             metrics::gauge!(METRIC_CLAIM_CHAN_DEPTH).set(claim_chan_depth(&tx) as f64);
+            let expires = after(Instant::now(), self.tuning.lease);
             match self.claim_for_workers().await {
                 Ok(items) if items.is_empty() => {
                     backoff = base;
@@ -1353,7 +1366,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                         let batch = chunk.to_vec();
                         tokio::select! {
                             () = stop.cancelled() => break 'outer,
-                            res = tx.send(batch) => {
+                            res = tx.send((batch,expires)) => {
                                 if res.is_err() {
                                     // Every worker is gone; nothing will ever
                                     // drain the channel again.
@@ -1396,12 +1409,12 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                 batch = async { rx.lock().await.recv().await } => batch,
             };
             match batch {
-                Some(batch) => {
+                Some((batch, expires)) => {
                     let worker = Self {
                         store: self.store.with_claims(&batch),
                         ..self.as_ref().clone()
                     };
-                    worker.process_batch(&batch).await;
+                    worker.process_claimed_batch(&batch, expires).await;
                 }
                 None => break,
             }
@@ -1412,7 +1425,13 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
     /// the store allows. Outcomes and metrics match one-by-one `process()`.
     /// One renewal task covers all keys for the whole batch (sequential
     /// fetches plus the batched store can outlive the lease).
+    #[cfg(test)]
     async fn process_batch(&self, items: &[PendingItem]) {
+        self.process_claimed_batch(items, after(Instant::now(), self.tuning.lease))
+            .await;
+    }
+
+    async fn process_claimed_batch(&self, items: &[PendingItem], expires: Instant) {
         let keys: Vec<DhtKey> = items.iter().map(|item| item.dht_key).collect();
         let _batch_renewals = RenewalGuard::spawn_all(
             self.store.clone(),
@@ -1460,7 +1479,22 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                 }
             }
         }
-        if !faileds.is_empty() {
+        if !faileds.is_empty()
+            && let Some(writer) = &self.failures
+        {
+            let items = faileds.iter().map(|(item, _)| (*item).clone()).collect();
+            let ok = writer.submit(items, expires).await;
+            for (item, outcome) in faileds {
+                self.emit(
+                    item,
+                    if ok {
+                        outcome
+                    } else {
+                        FetchOutcome::StoreError
+                    },
+                );
+            }
+        } else if !faileds.is_empty() {
             let keys: Vec<DhtKey> = faileds.iter().map(|(item, _)| item.dht_key).collect();
             match self.store.fail_batch(&keys).await {
                 Ok(()) => {
@@ -3212,7 +3246,9 @@ mod tests {
         let (tx, rx) = claim_channel();
         assert_eq!(claim_chan_depth(&tx), 0);
         for _ in 0..3 {
-            tx.send(vec![item(DhtKey([1; 20]))]).await.unwrap();
+            tx.send((vec![item(DhtKey([1; 20]))], Instant::now()))
+                .await
+                .unwrap();
         }
         assert_eq!(claim_chan_depth(&tx), 3);
         rx.lock().await.recv().await.unwrap();
@@ -3254,7 +3290,7 @@ mod tests {
             let rx = Arc::clone(&rx);
             let seen = Arc::clone(&seen);
             recorders.push(tokio::spawn(async move {
-                while let Some(batch) = rx.lock().await.recv().await {
+                while let Some((batch, _)) = rx.lock().await.recv().await {
                     lock(&seen).extend(batch.iter().map(|p| p.dht_key));
                 }
             }));
