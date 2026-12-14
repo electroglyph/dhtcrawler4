@@ -542,6 +542,7 @@ mod tests {
             peer_filters: Vec::new(),
             aware,
             unaware: 0,
+            throttled: false,
             families_attempted,
             empty_prefixes: Vec::new(),
         }
@@ -559,6 +560,7 @@ mod tests {
             peer_filters: vec![[0u8; dc4_dht::bloom::BLOOM_LEN]],
             aware: 1,
             unaware: 0,
+            throttled: false,
             families_attempted: 2,
             empty_prefixes: Vec::new(),
         }

@@ -61,7 +61,7 @@ sampler_live_share = 0.25
 # Answer no DHT queries and mark ours read-only (BEP 43). Leave false to be a
 # full, reciprocating DHT node.
 read_only = false
-fetch_workers = 8192
+fetch_workers = 4096
 max_connections = 24576
 max_metadata_bytes = 8388608
 # Total metadata bytes held by all fetches at once (memory bound).

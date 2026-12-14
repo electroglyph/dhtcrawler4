@@ -62,8 +62,8 @@ pub const SOURCE_PREFIX_V6: u32 = 48;
 pub const HINT_KEYS: usize = 100_000;
 /// Peers remembered per key in the hint map.
 pub const HINT_PEERS_PER_KEY: usize = 8;
-/// Lifetime of a hint.
-pub const HINT_TTL: Duration = Duration::from_secs(5 * 60);
+/// Cover the five-minute first retry plus queue and dial delays.
+pub const HINT_TTL: Duration = Duration::from_secs(10 * 60);
 /// Keys the removal-memory cache holds; beyond this it is cleared and
 /// rebuilt from the database (a documented heuristic: cooldowns only
 /// grow the cache under flap).
@@ -96,9 +96,7 @@ pub const METRIC_HINT_ADDED: &str = "dc4_hint_added_total";
 /// (re-filter/repeat dropped), `empty` (no hints for the key).
 pub const METRIC_HINT_USED: &str = "dc4_hint_used_total";
 /// Age of a consumed hint at take time, in seconds: `now - added_at` for
-/// each unexpired hint `take` returns. The p50 decides the `HINT_TTL`
-/// review (5 min today, 15 min if p50 exceeds TTL) — without it the bump
-/// decision has no signal.
+/// each unexpired hint `take` returns.
 pub const METRIC_HINT_AGE: &str = "dc4_hint_age_seconds";
 
 /// Capacities of zero are rejected loudly: a zero-capacity LRU cannot exist,

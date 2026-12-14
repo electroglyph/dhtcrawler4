@@ -1,0 +1,9 @@
+[Unit]
+Description=Prune unused Docker build cache older than seven days
+After=docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/usr/bin/docker builder prune --force --filter until=168h
+TimeoutStartSec=10min

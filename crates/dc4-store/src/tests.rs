@@ -1268,7 +1268,7 @@ async fn lookups_and_stats(pool: PgPool) {
 
     // Older days are included within the window and excluded outside it.
     sqlx::query(
-        "INSERT INTO stats_daily (day, fetched) VALUES \
+        "INSERT INTO stats_daily_shards (day, fetched) VALUES \
          ((now() AT TIME ZONE 'UTC')::date - 1, 7), \
          ((now() AT TIME ZONE 'UTC')::date - 3, 9), \
          ((now() AT TIME ZONE 'UTC')::date - 10, 1)",
@@ -3099,5 +3099,34 @@ async fn storage_streak_restarts_after_lost_observation_cutoff(pool: PgPool) {
             .await
             .unwrap(),
         1
+    );
+}
+
+#[sqlx::test]
+async fn daily_totals_merge_shards_and_exclude_rollbacks(pool: PgPool) {
+    let mut first = pool.begin().await.unwrap();
+    let mut second = pool.begin().await.unwrap();
+    bump_daily(&mut first, DailyCounter::Fetched, 7)
+        .await
+        .unwrap();
+    // Force a different shard even if the OS assigns colliding backend IDs.
+    sqlx::query(
+        "INSERT INTO stats_daily_shards(day, shard, fetched)
+                 SELECT day, (shard + 1) % 256, 3 FROM stats_daily_shards",
+    )
+    .execute(&mut *first)
+    .await
+    .unwrap();
+    first.commit().await.unwrap();
+    bump_daily(&mut second, DailyCounter::Fetched, 9)
+        .await
+        .unwrap();
+    second.rollback().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT fetched FROM stats_daily")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        10
     );
 }

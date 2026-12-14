@@ -325,16 +325,16 @@ async fn bump_daily(conn: &mut PgConnection, column: DailyCounter, n: i64) -> Re
     }
     let sql = match column {
         DailyCounter::Discovered => {
-            "INSERT INTO stats_daily (day, discovered) VALUES ((now() AT TIME ZONE 'UTC')::date, $1) \
-             ON CONFLICT (day) DO UPDATE SET discovered = stats_daily.discovered + EXCLUDED.discovered"
+            "INSERT INTO stats_daily_shards (day, discovered) VALUES ((now() AT TIME ZONE 'UTC')::date, $1) \
+             ON CONFLICT (day, shard) DO UPDATE SET discovered = stats_daily_shards.discovered + EXCLUDED.discovered"
         }
         DailyCounter::Fetched => {
-            "INSERT INTO stats_daily (day, fetched) VALUES ((now() AT TIME ZONE 'UTC')::date, $1) \
-             ON CONFLICT (day) DO UPDATE SET fetched = stats_daily.fetched + EXCLUDED.fetched"
+            "INSERT INTO stats_daily_shards (day, fetched) VALUES ((now() AT TIME ZONE 'UTC')::date, $1) \
+             ON CONFLICT (day, shard) DO UPDATE SET fetched = stats_daily_shards.fetched + EXCLUDED.fetched"
         }
         DailyCounter::FetchFailed => {
-            "INSERT INTO stats_daily (day, fetch_failed) VALUES ((now() AT TIME ZONE 'UTC')::date, $1) \
-             ON CONFLICT (day) DO UPDATE SET fetch_failed = stats_daily.fetch_failed + EXCLUDED.fetch_failed"
+            "INSERT INTO stats_daily_shards (day, fetch_failed) VALUES ((now() AT TIME ZONE 'UTC')::date, $1) \
+             ON CONFLICT (day, shard) DO UPDATE SET fetch_failed = stats_daily_shards.fetch_failed + EXCLUDED.fetch_failed"
         }
     };
     sqlx::query(sql).bind(n).execute(conn).await?;

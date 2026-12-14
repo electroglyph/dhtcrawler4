@@ -108,7 +108,7 @@ services:
     environment:
       <<: *dc4-env
       DC4_DATABASE__USER: dc4_crawler
-      # 8192 fetch workers plus admission and scrapes share this pool.
+      # 4096 fetch workers plus admission and scrapes share this pool.
       DC4_DATABASE__MAX_CONNECTIONS: "48"
     secrets:
       - source: dc4_crawler_password
@@ -161,7 +161,7 @@ services:
       timeout: 5s
       retries: 10
       start_period: 2m
-    mem_limit: 1g
+    mem_limit: 2g
 
   web:
     <<: *dc4

@@ -25,28 +25,21 @@ use crate::{
 /// positive a and b the highest set bit is equal exactly when
 /// (a XOR b) < (a AND b). Tombstoned rows are left alone: only a fetch
 /// revives those. The addition saturates at the bigint maximum instead of
-/// aborting the batch. The `sums` read locks its rows (`FOR UPDATE`), so a
-/// concurrent writer is re-read after it commits instead of being
-/// overwritten with a stale sum (READ COMMITTED re-evaluation).
+/// aborting the batch.
+/// The merged input has one row per key. UPDATE locks and re-evaluates
+/// the target row on concurrent modification, avoiding a second index
+/// lookup and a materialized FOR UPDATE result for every known key.
 const OBSERVE_KNOWN_SQL: &str = "\
-WITH input(k, n) AS (SELECT * FROM unnest($1::bytea[], $2::bigint[])),
-sums AS (
-  SELECT i.k AS k,
-         CASE WHEN t.seen_count > 9223372036854775807 - i.n
-              THEN 9223372036854775807
-              ELSE t.seen_count + i.n END AS new_seen,
-         t.seen_count AS old_seen
-    FROM input i JOIN torrents t ON t.dht_key = i.k AND t.deleted_at IS NULL
-   FOR UPDATE
-)
 UPDATE torrents t
-   SET seen_count = s.new_seen,
+   SET seen_count = least(t.seen_count, 9223372036854775807 - i.n) + i.n,
        last_seen_at = now(),
-       change_seq = CASE WHEN (s.old_seen # s.new_seen) > (s.old_seen & s.new_seen)
-                         THEN nextval('change_seq') ELSE t.change_seq END
-  FROM sums s
- WHERE t.dht_key = s.k AND t.deleted_at IS NULL
-RETURNING s.k";
+       change_seq = CASE WHEN
+           (t.seen_count # (least(t.seen_count, 9223372036854775807 - i.n) + i.n)) >
+           (t.seen_count & (least(t.seen_count, 9223372036854775807 - i.n) + i.n))
+           THEN nextval('change_seq') ELSE t.change_seq END
+  FROM unnest($1::bytea[], $2::bigint[]) AS i(k, n)
+ WHERE t.dht_key = i.k AND t.deleted_at IS NULL
+RETURNING i.k";
 
 /// Same, for keys that are another name of a stored torrent (its v1 infohash or
 /// truncated v2 infohash, while the row is stored under a different DHT key).

@@ -1,0 +1,9 @@
+[Unit]
+Description=Record crawler throughput and disk usage
+After=docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/home/ubuntu/dhtcrawler4/scripts/server-stats.sh
+TimeoutStartSec=45

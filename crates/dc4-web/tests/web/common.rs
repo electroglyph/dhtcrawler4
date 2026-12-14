@@ -320,7 +320,7 @@ pub fn index_of(torrents: &[TorrentRecord]) -> TestIndex {
 
 impl TestIndex {
     /// Commits `t` to the index and reloads the searcher, so the next
-    /// request observes a new index stamp and the search cache invalidates.
+    /// request observes a new index stamp.
     /// Mirrors [`index_of`]; the checkpoint only advances the stored
     /// payload, which the stamp ignores.
     pub fn commit(&self, t: &TorrentRecord) {

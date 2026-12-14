@@ -901,7 +901,8 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         metrics::counter!(
             METRIC_FETCH,
             "outcome" => outcome.as_str(),
-            "est" => est_bucket(item.seeders_est)
+            "est" => est_bucket(item.seeders_est),
+            "attempt" => if item.attempts == 0 { "first" } else { "retry" }
         )
         .increment(1);
         tracing::debug!(
@@ -934,7 +935,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         if hinted.is_empty() {
             metrics::counter!(METRIC_HINT_USED, "outcome" => "empty").increment(1);
         }
-        for peer in hinted {
+        for &peer in &hinted {
             match self.filter.accept(peer, &own) {
                 Some(peer) if seen.insert(peer) => {
                     metrics::counter!(METRIC_HINT_USED, "outcome" => "dialed").increment(1);
@@ -993,7 +994,13 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                     Ok(permit) => {
                         attempts = attempts.saturating_add(1);
                         metrics::counter!(METRIC_DIALS, "est" => bucket).increment(1);
-                        running.push(async move { (peer, self.attempt(peer, key, permit).await) });
+                        let from_hint = hinted.contains(&peer);
+                        if from_hint {
+                            metrics::counter!("dc4_hint_dials_total").increment(1);
+                        }
+                        running.push(async move {
+                            (peer, from_hint, self.attempt(peer, key, permit).await)
+                        });
                         if busy_since.is_none() {
                             busy_since = Some(Instant::now());
                         }
@@ -1042,6 +1049,15 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                     }
                 }, if lookup.is_some() => {
                     lookups_done = lookups_done.saturating_add(1);
+                    let result = if !report.peers.is_empty() {
+                        "peers"
+                    } else if report.aware > 0 || report.unaware > 0 {
+                        "empty_reply"
+                    } else {
+                        "no_reply"
+                    };
+                    metrics::counter!("dc4_fetch_lookups_total", "result" => result,
+                        "throttled" => if report.throttled { "true" } else { "false" }).increment(1);
                     lookup = None;
                     if t_lookup.is_none() {
                         t_lookup = Some(Instant::now());
@@ -1127,7 +1143,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                         }
                     }
                 }
-                Some((peer, result)) = running.next(), if !running.is_empty() => {
+                Some((peer, from_hint, result)) = running.next(), if !running.is_empty() => {
                     progress = progress.saturating_add(1);
                     if running.is_empty()
                         && let Some(since) = busy_since.take()
@@ -1136,6 +1152,9 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                     }
                     match result {
                         Ok(info) => {
+                            if from_hint {
+                                metrics::counter!("dc4_hint_metadata_total").increment(1);
+                            }
                             // Already fed on TCP connect (see `attempt`); re-offer:
                             // a peer that served metadata just proved live again,
                             // resetting the ring's fail count.
@@ -2845,10 +2864,9 @@ mod tests {
                     let k2 = DhtKey([103; 20]);
                     store.enqueue(k2);
                     let f2 = fetcher(&store, FixedPeers(vec![dead_addr2]));
-                    assert_eq!(
-                        f2.process(&item_with(k2, None)).await,
-                        FetchOutcome::FetchFailed
-                    );
+                    let mut retry = item_with(k2, None);
+                    retry.attempts = 1;
+                    assert_eq!(f2.process(&retry).await, FetchOutcome::FetchFailed);
                 });
         });
         let text = handle.render();
@@ -2865,10 +2883,12 @@ mod tests {
             .find(|l| l.starts_with("dc4_fetch_total{") && l.contains("est=\"high\""))
             .unwrap_or_else(|| panic!("no high-bucket fetch_total:\n{text}"));
         assert!(fetch_line.contains("outcome=\"fetch_failed\""), "{text}");
+        assert!(fetch_line.contains("attempt=\"first\""), "{text}");
         let null_line = text
             .lines()
             .find(|l| l.starts_with("dc4_fetch_total{") && l.contains("est=\"null\""))
             .unwrap_or_else(|| panic!("no null-bucket fetch_total:\n{text}"));
+        assert!(null_line.contains("attempt=\"retry\""), "{text}");
         assert!(null_line.contains("outcome=\"fetch_failed\""), "{text}");
     }
 
@@ -3524,6 +3544,7 @@ mod tests {
                 peer_filters: vec![[0u8; dc4_dht::bloom::BLOOM_LEN]],
                 aware: 1,
                 unaware: 0,
+                throttled: false,
                 families_attempted: 2,
                 empty_prefixes: Vec::new(),
             }

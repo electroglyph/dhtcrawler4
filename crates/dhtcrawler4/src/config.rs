@@ -349,7 +349,7 @@ impl Default for CrawlConfig {
             identities: 3,
             sampler_live_share: 0.25,
             read_only: false,
-            fetch_workers: 8192,
+            fetch_workers: 4096,
             max_connections: 24576,
             max_metadata_bytes: dc4_peer::DEFAULT_MAX_METADATA,
             max_inflight_metadata_bytes: 1024 * 1024 * 1024,

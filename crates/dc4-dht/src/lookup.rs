@@ -123,6 +123,8 @@ pub(crate) struct ScrapeOutcome {
     pub(crate) aware: usize,
     /// Responses without filter keys.
     pub(crate) unaware: usize,
+    /// At least one local query was throttled during traversal.
+    pub(crate) throttled: bool,
     pub(crate) empty_prefixes: Vec<std::net::IpAddr>,
 }
 
@@ -154,6 +156,8 @@ struct Lookup {
     aware: usize,
     /// Scrape responses without filter keys.
     unaware: usize,
+    /// At least one local query was throttled during traversal.
+    throttled: bool,
     empty_prefixes: Vec<std::net::IpAddr>,
     /// Aware scrape responses whose own `BFsd` estimates nonzero (one live
     /// proof each, §4b win 2). Only these may end the traversal early; a
@@ -186,6 +190,7 @@ impl Lookup {
             peer_filters: Vec::new(),
             aware: 0,
             unaware: 0,
+            throttled: false,
             empty_prefixes: Vec::new(),
             live_proofs: 0,
         }
@@ -295,6 +300,7 @@ impl Lookup {
         let Some(cand) = self.cands.iter_mut().find(|c| c.node.addr == addr) else {
             return false;
         };
+        self.throttled |= matches!(result, Err(QueryError::Throttled));
         let response = match result {
             Ok(r) if r.id == cand.node.id => r,
             _ => {
@@ -407,6 +413,7 @@ impl Lookup {
             peer_filters: self.peer_filters,
             aware: self.aware,
             unaware: self.unaware,
+            throttled: self.throttled,
             empty_prefixes: self.empty_prefixes,
         }
     }
@@ -1008,7 +1015,9 @@ mod tests {
         assert!(!l.complete(batch[0].addr, Ok(r), best));
         // One unaware response (no filter keys) still counts as answered.
         assert!(!l.complete(batch[1].addr, Ok(reply(NodeId([2; 20]), vec![])), best));
+        assert!(!l.complete(batch[2].addr, Err(QueryError::Throttled), best));
         let out = l.scrape_outcome();
+        assert!(out.throttled);
         assert_eq!(out.aware, 1);
         assert_eq!(out.unaware, 1);
         assert_eq!(out.seed_filters.len(), 1);
@@ -1024,6 +1033,7 @@ mod tests {
             peer_filters: Vec::new(),
             aware: 0,
             unaware: 3,
+            throttled: false,
             empty_prefixes: Vec::new(),
         };
         assert_eq!(crate::bloom::estimate_or(&empty.seed_filters), None);

@@ -7,7 +7,7 @@
 //! HTTP stays `no-store`; this is not client caching.
 //!
 //! Invalidation is TTL + LRU + a global [`IndexStamp`](dc4_search::IndexStamp):
-//! any index commit clears the whole map on next request. Concurrent misses
+//! append-only changes can reuse results for up to 30 seconds. Concurrent misses
 //! for the same key coalesce onto one index search (§3 singleflight).
 //!
 //! The cache key holds query text in memory only. Nothing here logs a
@@ -93,10 +93,11 @@ type InflightFlight = (
 struct Entry {
     results: SearchResults,
     expires_at: tokio::time::Instant,
+    inserted_at: tokio::time::Instant,
 }
 
 struct Inner {
-    /// Index version all entries were read at; a change clears the map.
+    /// Latest observed index version.
     stamp: IndexStamp,
     map: LruCache<CacheKey, Entry>,
     /// One cell per concurrently missed distinct key; removed when its
@@ -107,6 +108,31 @@ struct Inner {
     /// a cancelled leader never installs, so without the sweep the map
     /// (and the query text in its keys) would grow without bound.
     inflight: HashMap<CacheKey, InflightFlight>,
+}
+
+impl Inner {
+    /// Preserve entries only if every old segment and its delete opstamp
+    /// survives. A merge, removal or replacement invalidates immediately.
+    fn advance(&mut self, next: IndexStamp) -> bool {
+        let appended = next.len() > self.stamp.len()
+            && self
+                .stamp
+                .iter()
+                .all(|(id, deletes)| next.get(id) == Some(deletes));
+        if appended {
+            // Repeated additions must never extend an earlier deadline.
+            for (_, entry) in &mut self.map {
+                entry.expires_at = entry
+                    .expires_at
+                    .min(entry.inserted_at + Duration::from_secs(30));
+            }
+        } else {
+            self.map.clear();
+        }
+        self.inflight.clear();
+        self.stamp = next;
+        appended
+    }
 }
 
 /// The search query cache. Disabled when the config has zero entries or a
@@ -195,14 +221,7 @@ impl SearchCache {
         inner
             .inflight
             .retain(|_, (_, since)| at.saturating_duration_since(*since) < self.ttl);
-        if !search.stamp_matches(&inner.stamp) {
-            inner.stamp = search.stamp();
-            inner.map.clear();
-            // In-flight cells belong to the old stamp: drop them so a stale
-            // flight can neither rewind the stamp nor insert stale results
-            // in `install` (its cell is gone, so the install no-ops, while
-            // waiters still holding the cell share its outcome).
-            inner.inflight.clear();
+        if !search.stamp_matches(&inner.stamp) && !inner.advance(search.stamp()) {
             metrics::counter!(metric_names::SEARCH_CACHE_MISSES, "reason" => "stamp").increment(1);
         } else {
             let live = inner.map.peek(key).map(|e| e.expires_at > now());
@@ -245,7 +264,7 @@ impl SearchCache {
     }
 
     /// Installs a completed flight: removes the inflight cell iff it is
-    /// still ours, adopts a newer post-search stamp (clearing first), and
+    /// still ours, adopts a newer post-search stamp, and
     /// inserts only non-empty successes. Errors and empties are shared by
     /// the flight but never inserted.
     pub(crate) fn install(
@@ -270,14 +289,14 @@ impl SearchCache {
             return;
         };
         if *post != inner.stamp {
-            inner.map.clear();
-            inner.stamp = post.clone();
+            inner.advance(post.clone());
         }
         if !results.hits.is_empty() {
             inner.map.put(
                 key.clone(),
                 Entry {
                     results: results.clone(),
+                    inserted_at: now(),
                     expires_at: now().checked_add(self.ttl).unwrap_or_else(now),
                 },
             );
@@ -494,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn stamp_mismatch_clears_everything() {
+    fn additions_keep_hits_but_deletions_clear_everything() {
         let (dir, search) = handle();
         let cache = SearchCache::new(config(100, Duration::from_secs(60)), search.stamp());
         let stamp = search.stamp();
@@ -521,7 +540,18 @@ mod tests {
         index.reload().unwrap();
         assert!(!search.stamp_matches(&cache.lock().unwrap().stamp));
 
-        // Next request clears the whole map and adopts the new stamp.
+        assert!(matches!(
+            cache.pre_search(&a, &search).unwrap(),
+            PreSearch::Hit(_)
+        ));
+        assert!(
+            cache.lock().unwrap().map.peek(&a).unwrap().expires_at
+                <= now() + Duration::from_secs(30)
+        );
+        writer.delete(1).unwrap();
+        writer.commit(2).unwrap();
+        index.reload().unwrap();
+        // The deletion clears both entries on the next request.
         assert!(matches!(
             cache.pre_search(&a, &search).unwrap(),
             PreSearch::Lead(_)

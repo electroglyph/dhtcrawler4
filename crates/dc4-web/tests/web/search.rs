@@ -500,7 +500,7 @@ async fn empty_searches_are_never_cached() {
 }
 
 #[tokio::test]
-async fn commit_between_requests_invalidates_the_cache() {
+async fn append_between_requests_reuses_recent_results() {
     let _serial = serial().await;
     let app = app(vec![torrent(1, "zzforbiddenzz one", &[("a", 1)])]);
     let searches = metrics().histogram_count("dc4_search_seconds");
@@ -517,20 +517,19 @@ async fn commit_between_requests_invalidates_the_cache() {
         searches + 1
     );
 
-    // A commit changes the index stamp, so the whole cache clears: the next
-    // request searches again and sees the new torrent.
+    // An append preserves the previous short-lived result.
     app.commit_torrent(torrent(2, "zzforbiddenzz two", &[("b", 2)]));
     let r = send(&app.router, get("/search?q=zzforbiddenzz")).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body.contains("2 torrents match your search."));
+    assert!(r.body.contains("1 torrent matches your search."));
     assert_eq!(
         metrics().histogram_count("dc4_search_seconds"),
-        searches + 2
+        searches + 1
     );
-    assert_eq!(metrics().counter("dc4_search_cache_hits_total"), hits + 1);
+    assert_eq!(metrics().counter("dc4_search_cache_hits_total"), hits + 2);
     assert_eq!(
         metrics().counter("dc4_search_cache_misses_total{reason=stamp}"),
-        stamps + 1
+        stamps
     );
 }
 

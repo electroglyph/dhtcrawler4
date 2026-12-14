@@ -134,7 +134,7 @@ sudoedit /etc/dhtcrawler4/dhtcrawler4.toml
 
 Change in `[database]`: `host = "127.0.0.1"` (leave port 5432, name `dc4`).
 On a server, also raise `max_connections`: it sizes each role's database
-pool and the default 8 is lean for 8192 fetch workers (the Docker deployment
+pool and the default 8 is lean for 4096 fetch workers (the Docker deployment
 runs crawl at 48 via `DC4_DATABASE__MAX_CONNECTIONS`). Keep the sum across
 roles comfortably under PostgreSQL's own `max_connections` — the stock
 default of 100 leaves little headroom once you raise the crawl pool (the
@@ -303,11 +303,11 @@ Docker Compose sets these container memory limits:
 | Service    | RAM   | Disk                   |
 | ---------- | ----- | ---------------------- |
 | crawl      | 6 GiB | a few MiB of DHT state |
-| index      | 1 GiB | grows with the corpus  |
+| index      | 2 GiB | grows with the corpus  |
 | web        | 3 GiB | shares the index       |
 | PostgreSQL | 3 GiB | grows with the corpus  |
 
-These limits total 13 GiB. Size the host for the services' combined memory
+These limits total 14 GiB. Size the host for the services' combined memory
 usage under load and leave room for the OS and Docker. The web limit includes
 the file cache for the search index. Disk: tens of GiB to start; the database
 and the search index grow as torrents are discovered, so leave room (100+ GiB
@@ -513,7 +513,7 @@ editing the Caddyfile, validate it and reload Caddy.
 Expect the first searchable torrents within minutes and a steadily growing
 index over hours to days. The default crawl budget (`max_packets_per_sec =
 6000`, `fetch_packets_per_sec = 6000` for fetch traversals
-(`DC4_CRAWL__FETCH_PACKETS_PER_SEC`), 8192 fetch
+(`DC4_CRAWL__FETCH_PACKETS_PER_SEC`), 4096 fetch
 workers) is sized for a server; lower it in
 `deploy/config/dhtcrawler4.toml` on a home connection. Trap: setting
 `fetch_packets_per_sec` (or any packet budget) to `"0"` means "treated as
@@ -614,6 +614,41 @@ Every `docker compose` command in this section runs from `deploy/` — the
 directory holding `docker-compose.yml`. The build context (`..`) and the
 `./secrets` mounts only resolve from there, so `cd ~/dhtcrawler4/deploy`
 first and stay there.
+
+### Upgrade daily statistics to migration 15 (Docker)
+
+Stop all old crawler writers before applying migration 15. It keeps historical
+counts in shard zero and exposes the original columns through the read-only
+`stats_daily` view. Earlier crawlers cannot write to this view.
+
+```sh
+docker compose build crawl
+docker compose stop crawl
+docker compose run --rm --no-deps migrate
+docker compose up -d --no-build
+```
+
+On hosts with a local override, check `DC4_CRAWL__FETCH_WORKERS` before
+restarting. An explicit override takes precedence over the new 4096 default.
+Search cache entries survive append-only index changes for up to 30 seconds
+from insertion. Changed delete stamps or missing segments clear the cache.
+
+For the optional Ubuntu host monitor, adapt the user and checkout path in
+`dc4-stats.service`, then install both units from `deploy/`.
+
+```sh
+sudo install -m 644 dc4-stats.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now dc4-stats.timer
+sudo journalctl -u dc4-stats.service --since yesterday -o cat
+```
+
+Samples every 15 minutes include disk space, database size, CPU ticks,
+lock waiters and cumulative process counters. Compare deltas across 24 hours,
+splitting at restarts. Compare successful fetches per hour, spacing throttles,
+and time spent waiting on statistics writes before increasing concurrency.
+The optional `dc4-build-cache` service and timer use the same installation
+steps to prune unused Docker build cache older than seven days each Sunday.
 
 ### Upgrade from 0.8.x to 0.9 (Docker)
 
@@ -836,8 +871,13 @@ How to read the output:
   `dc4_blocked_total{reason="peer_address"}` filter drops), and traversal /
   tracker peers feeding retries show as `dc4_hint_added_total{source="traversal"}`
   / `{source="tracker"}` with a matching `dialed` on the retry.
-  Hint age at take time reports as `dc4_hint_age_seconds` — its p50 decides
-  the `HINT_TTL` review (5 min today, 15 min if p50 exceeds TTL).
+  Hints expire after ten minutes, allowing for a five-minute retry delay.
+  Compare `dc4_hint_metadata_total` with `dc4_hint_dials_total` to measure
+  metadata returned by hinted peers. Track age via `dc4_hint_age_seconds`.
+  Split `dc4_fetch_total` by `attempt` (first or retry) to measure retry yield.
+  `dc4_fetch_lookups_total` separates empty replies, missing replies and
+  peer results. Its throttled label indicates at least one local refusal
+  during the traversal, which can coexist with successful responses.
   `dc4_lookup_duration_seconds{kind="fetch"}` p99 is
   the fetch-budget health signal. `dc4_fetch_stage_seconds{stage}` splits
   per-key worker time into `lookup`/`triage`/`dial`/`store`/`total` — the

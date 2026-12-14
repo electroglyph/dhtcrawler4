@@ -247,6 +247,7 @@ async fn roles_have_least_privilege() {
     must_deny(&indexer, "SELECT nextval('change_seq')").await;
     must_deny(&indexer, "SELECT count(*) FROM pending").await;
     must_deny(&indexer, "SELECT * FROM stats_daily").await;
+    must_deny(&indexer, "SELECT * FROM stats_daily_shards").await;
     must_deny(&indexer, "SELECT * FROM settings").await;
     assert_denied("indexer pending_depth", indexer.pending_depth().await);
 
@@ -272,9 +273,10 @@ async fn roles_have_least_privilege() {
     )
     .await;
     must_deny(&web, "SELECT * FROM audit_log").await;
+    must_deny(&web, "SELECT * FROM stats_daily_shards").await;
     must_deny(
         &web,
-        "INSERT INTO stats_daily (day) VALUES (current_date - 100)",
+        "INSERT INTO stats_daily_shards (day) VALUES (current_date - 100)",
     )
     .await;
     must_deny(&web, "SELECT * FROM settings").await;

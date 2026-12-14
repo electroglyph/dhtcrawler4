@@ -221,6 +221,8 @@ pub struct ScrapeReport {
     pub aware: usize,
     /// Responses without filter keys.
     pub unaware: usize,
+    /// At least one local query was throttled during traversal.
+    pub throttled: bool,
     /// Address families actually scraped (one pass per bound socket).
     /// A dead verdict is only valid when every available family was
     /// attempted (both on dual-stack; v4 alone when the node has no v6).
@@ -265,6 +267,7 @@ impl ScrapeReport {
         self.peer_filters.extend(outcome.peer_filters);
         self.aware = self.aware.saturating_add(outcome.aware);
         self.unaware = self.unaware.saturating_add(outcome.unaware);
+        self.throttled |= outcome.throttled;
     }
 }
 
@@ -608,6 +611,7 @@ mod scrape_tests {
             },
             aware,
             unaware: 1,
+            throttled: false,
             empty_prefixes: Vec::new(),
         }
     }
