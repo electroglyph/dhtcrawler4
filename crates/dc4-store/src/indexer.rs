@@ -11,8 +11,8 @@ use crate::{
 
 /// Rows of a [`Store::changes_since`] page: at most `$3` rows with
 /// `$1 < change_seq <= $2`, stopping once the earlier rows hold `$4` bytes of
-/// text (the first row is always included). The sizes come from the JSON text
-/// of `files`, which is at least as long as the joined paths. Only the rows
+/// text (the first row is always included). The stored charge includes the name and
+/// the serialized JSON, at least as long as the joined paths. Only the rows
 /// kept are joined back and have their paths assembled.
 ///
 /// Hard-purged tombstones join the same stream: `purge_tombstoned` records
@@ -22,7 +22,7 @@ use crate::{
 const CHANGES_SQL: &str = concat!(
     "\
 WITH page AS (
-    (SELECT t.id, t.change_seq, octet_length(t.name)::bigint + octet_length(t.files::text) AS bytes
+    (SELECT t.id, t.change_seq, t.feed_bytes AS bytes
        FROM torrents t
       WHERE t.change_seq > $1 AND t.change_seq <= $2 AND (NOT $5 OR t.deleted_at IS NULL))
     UNION ALL

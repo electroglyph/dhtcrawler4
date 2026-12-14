@@ -3172,3 +3172,51 @@ async fn depth_tracks_rollbacks_upserts_concurrency_and_truncation(pool: PgPool)
     store.observe(&input, NO_LIMIT).await.unwrap();
     assert_eq!(store.check_pending_depth().await.unwrap(), (2, 2));
 }
+
+#[sqlx::test(migrations = false)]
+async fn feed_charge_backfill_commits_batches_and_resumes(pool: PgPool) {
+    MIGRATOR.run_to(20260901000015, &pool).await.unwrap();
+    insert_bare_torrents(&pool, 1_030).await;
+    let store = Store::from_pool(pool.clone());
+    let mark = store.high_water_mark().await.unwrap();
+    // Interrupt the first row of the second batch. A transaction spanning
+    // the entire table would lose the first batch, too.
+    sqlx::raw_sql(
+        "CREATE FUNCTION interrupt_backfill() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'test interruption'; END $$;
+         CREATE TRIGGER interrupt_backfill BEFORE UPDATE ON torrents
+         FOR EACH ROW WHEN (NEW.id = 513) EXECUTE FUNCTION interrupt_backfill()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut session = pool.acquire().await.unwrap();
+    let error = MIGRATOR.run(&mut *session).await.unwrap_err();
+    assert!(error.to_string().contains("test interruption"), "{error}");
+    // Also release the failed migrator's session-level advisory lock.
+    session.close().await.unwrap();
+    let charged: i64 = sqlx::query_scalar("SELECT count(feed_bytes) FROM torrents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(charged, 512);
+    sqlx::raw_sql(
+        "DROP TRIGGER interrupt_backfill ON torrents;
+         UPDATE torrents SET name = '€' WHERE id=1;
+         UPDATE torrents SET files = '[{\"p\":\"one\"},{\"p\":\"two\"}]' WHERE id=600",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    assert_eq!(store.high_water_mark().await.unwrap(), mark);
+    let correct: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM torrents WHERE feed_bytes =
+            octet_length(name)::bigint + octet_length(files::text)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(correct, 1_030);
+}
