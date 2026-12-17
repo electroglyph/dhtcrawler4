@@ -42,9 +42,9 @@ use crate::stores::CrawlStore;
 /// Capacity of the channel from the DHT node to admission.
 pub const DISCOVERED_CHANNEL_CAPACITY: usize = 65_536;
 /// Keys per dedup generation.
-pub const DEDUP_GENERATION_KEYS: usize = 2_000_000;
+pub const DEDUP_GENERATION_KEYS: usize = 3_000_000;
 /// Age at which the dedup set starts a new generation.
-pub const DEDUP_ROTATION: Duration = Duration::from_secs(30 * 60);
+pub const DEDUP_ROTATION: Duration = Duration::from_secs(45 * 60);
 /// Distinct source networks a `get_peers`-only key needs.
 pub const GET_PEERS_MIN_SOURCES: usize = 2;
 /// First-sighting `get_peers` keys admitted per flush cycle (20% of
