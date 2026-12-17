@@ -917,6 +917,10 @@ impl<S: CrawlStore> Admission<S> {
         loop {
             match self.store.observe_with_gate(&batch, self.max_pending).await {
                 Ok((outcome, shed)) => {
+                    metrics::counter!("dc4_observed_total", "result" => "known")
+                        .increment(outcome.known);
+                    metrics::counter!("dc4_observed_total", "result" => "queued")
+                        .increment(outcome.queued);
                     if let Some(shed) = shed {
                         self.shed_sampler = shed;
                     }

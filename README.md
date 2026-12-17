@@ -708,6 +708,36 @@ On a native upgrade, stop the old crawler and indexer, apply the migration
 as the database owner using the 0.9 binary, then start the updated indexer
 and any configured sampler before starting the crawler.
 
+### Upgrade a populated catalog to migration 19
+
+Before the standard update, build the tombstone index online as the table
+owner in the application database. Use a session outside a transaction.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS torrents_tombstone_due
+  ON torrents (deleted_at) WHERE deleted_at IS NOT NULL;
+SELECT indisvalid, pg_get_indexdef(indexrelid)
+  FROM pg_index WHERE indexrelid = 'torrents_tombstone_due'::regclass;
+```
+
+Verify the definition and that `indisvalid` is true. An interrupted concurrent
+build may leave an invalid index. Rebuild it before running the migration.
+Fresh installs create the index transactionally. On an existing installation
+skipping the concurrent step can block writes during the scan.
+
+### Fetch scheduling and monitoring
+
+A positive tracker result lets an initially unmeasured key use the existing
+live-key dial ceiling immediately. The lookup count, connection cap, per-host
+spacing and five-minute first retry stay unchanged. The estimate label on
+fetches and dials still describes what was known when the key was claimed.
+
+The host monitor records queue age, admission sources, completed lookup
+sends, search repeats and deadlocks. Repeated first claims are estimated from
+a bounded 1/256 sample of process-local fingerprints. Lease recovery can also
+repeat a first claim. Search repeat counters cover cache-enabled lookups of the
+same key within 30 seconds subject to LRU eviction. Neither metric exports keys.
+
 ### Standard update (Docker)
 
 ```sh

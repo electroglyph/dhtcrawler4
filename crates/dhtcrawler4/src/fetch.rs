@@ -939,7 +939,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         let bucket = est_bucket(est);
         // The estimate bucket sets the per-key budget; tuning stays a
         // global ceiling so a lowered test knob still binds.
-        let max_attempts = effort.max_attempts.min(self.tuning.max_attempts);
+        let mut max_attempts = effort.max_attempts.min(self.tuning.max_attempts);
         let mut own = OwnAddrs::of(&self.peers);
         let mut queue: VecDeque<SocketAddr> = VecDeque::new();
         let mut seen: HashSet<SocketAddr> = HashSet::new();
@@ -1070,6 +1070,9 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                     };
                     metrics::counter!("dc4_fetch_lookups_total", "result" => result,
                         "throttled" => if report.throttled { "true" } else { "false" }).increment(1);
+                    metrics::counter!("dc4_lookup_sends_total").increment(report.sends);
+                    metrics::counter!("dc4_lookup_dispatch_total",
+                        "sent" => if report.sends == 0 { "zero" } else { "some" }).increment(1);
                     lookup = None;
                     if t_lookup.is_none() {
                         t_lookup = Some(Instant::now());
@@ -1123,6 +1126,11 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                         && announce.is_none()
                         && let Some(t) = self.tracker.clone()
                     {
+                        // Use live evidence immediately, without waiting for a
+                        // second claim or adding a second DHT traversal.
+                        if est.is_none() {
+                            max_attempts = effort_for(seeders).max_attempts.min(self.tuning.max_attempts);
+                        }
                         let fut = async move { t.announce_peers(key).await };
                         announce = Some(
                             Box::pin(fut)
@@ -1338,6 +1346,13 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
     ) {
         let base = self.tuning.store_retry_base;
         let mut backoff = base;
+        // Sample repeated first claims (including reclaimed expired leases).
+        // Keep process-local fingerprints only, for about a day at 30M/day.
+        use std::hash::{BuildHasher, RandomState};
+        let hash = RandomState::new();
+        let mut recent = lru::LruCache::new(
+            std::num::NonZeroUsize::new(131_072).unwrap_or(std::num::NonZeroUsize::MIN),
+        );
         metrics::gauge!(METRIC_CLAIM_CHAN_DEPTH).set(0.0);
         'outer: loop {
             if stop.is_cancelled() {
@@ -1363,6 +1378,15 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                 Ok(items) => {
                     backoff = base;
                     let batch_size = usize::try_from(CLAIM_BATCH).unwrap_or(usize::MAX).max(1);
+                    for item in items.iter().filter(|item| item.attempts == 0) {
+                        let fingerprint = hash.hash_one(item.dht_key);
+                        if fingerprint & 255 == 0 {
+                            let repeated = recent.put(fingerprint, ()).is_some();
+                            metrics::counter!("dc4_first_claim_sample_total",
+                                "repeat" => if repeated { "yes" } else { "no" })
+                            .increment(1);
+                        }
+                    }
                     for chunk in items.chunks(batch_size) {
                         let batch = chunk.to_vec();
                         tokio::select! {
@@ -2581,7 +2605,8 @@ mod tests {
             ..TrackerConfig::default()
         };
         let tracker = TrackerHandle::start(&cfg, store.clone()).await.unwrap();
-        let peers = ScriptedLookups::new(vec![]);
+        let (initial, counts) = counting_pool(3).await;
+        let peers = ScriptedLookups::new(vec![vec![], initial]);
         let f = Arc::new(Fetcher::new(
             store.clone(),
             peers,
@@ -2604,6 +2629,14 @@ mod tests {
             dials.load(std::sync::atomic::Ordering::SeqCst) > 0,
             "tracker-announced peer was dialed"
         );
+
+        // Three dial attempts exhaust the unknown-key budget. Positive
+        // tracker evidence must let this claim try the announced peer too.
+        let before = dials.load(std::sync::atomic::Ordering::SeqCst);
+        let second = DhtKey([56; 20]);
+        assert!(matches!(f.obtain(second, None).await, Obtained::Failed));
+        assert_eq!(dial_count(&counts), 3);
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), before + 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3582,6 +3615,7 @@ mod tests {
                 aware: 1,
                 unaware: 0,
                 throttled: false,
+                sends: 0,
                 families_attempted: 2,
                 empty_prefixes: Vec::new(),
             }

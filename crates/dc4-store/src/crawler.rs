@@ -1341,9 +1341,17 @@ impl Store {
             })
             .unzip();
         sqlx::query(
-            "UPDATE pending p SET seeders_est = v.count
-            FROM unnest($1::bytea[], $2::integer[]) v(key, count)
-            WHERE p.dht_key = v.key AND p.seeders_est IS DISTINCT FROM v.count",
+            // Use the same row lock order as failure batches, regardless of
+            // tracker response order or the join plan chosen by PostgreSQL.
+            "WITH locked AS MATERIALIZED (
+                SELECT p.dht_key, v.count
+                FROM pending p JOIN unnest($1::bytea[], $2::integer[]) v(key, count)
+                  ON p.dht_key = v.key
+                WHERE p.seeders_est IS DISTINCT FROM v.count
+                ORDER BY p.dht_key FOR UPDATE OF p
+            )
+            UPDATE pending p SET seeders_est = l.count
+            FROM locked l WHERE p.dht_key = l.dht_key",
         )
         .bind(keys)
         .bind(counts)

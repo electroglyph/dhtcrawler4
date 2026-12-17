@@ -14,6 +14,7 @@
 //! query or labels a metric with one (R11).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -100,6 +101,9 @@ struct Inner {
     /// Latest observed index version.
     stamp: IndexStamp,
     map: LruCache<CacheKey, Entry>,
+    // Only process-local fingerprints survive invalidations, never results.
+    hash: RandomState,
+    recent: LruCache<u64, tokio::time::Instant>,
     /// One cell per concurrently missed distinct key; removed when its
     /// flight completes. The outer `Arc` lets the leader remove the entry
     /// while waiters still await the cell; the inner `Arc` shares the
@@ -170,6 +174,8 @@ impl SearchCache {
             inner: Some(Mutex::new(Inner {
                 stamp: initial_stamp,
                 map: LruCache::new(cap),
+                hash: RandomState::new(),
+                recent: LruCache::new(cap),
                 inflight: HashMap::new(),
             })),
             ttl: config.ttl,
@@ -218,6 +224,11 @@ impl SearchCache {
     pub(crate) fn pre_search(&self, key: &CacheKey, search: &SearchHandle) -> Option<PreSearch> {
         let mut inner = self.lock()?;
         let at = now();
+        let fingerprint = inner.hash.hash_one(key);
+        let repeated = inner.recent.put(fingerprint, at).is_some_and(|previous| {
+            at.saturating_duration_since(previous) < Duration::from_secs(30)
+        });
+        metrics::counter!("dc4_search_recent_total", "repeat" => if repeated { "yes" } else { "no" }).increment(1);
         // Abandoned flights first: a cancelled leader never installs, so
         // entries older than the entry TTL are dropped (waiters holding the
         // cell are unaffected; a later install for a swept cell no-ops).

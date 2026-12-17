@@ -913,6 +913,7 @@ impl Inner {
         method: Method,
         expect: Option<NodeId>,
         traversal_deadline: Instant,
+        sends: &std::sync::atomic::AtomicU64,
     ) -> Result<Response, QueryError> {
         let addr = normalize_addr(addr);
         let tuning = &self.cfg.tuning;
@@ -979,6 +980,7 @@ impl Inner {
             counters.drop_packet(DropReason::SendError);
             return Err(QueryError::Send);
         }
+        sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         incr(&counters.packets_out);
         self.counters.queries_sent.count(&method);
 
@@ -1957,6 +1959,7 @@ mod tests {
                 ping(),
                 None,
                 Instant::now() + Duration::from_secs(1),
+                &std::sync::atomic::AtomicU64::new(0),
             )
             .await;
         assert!(
@@ -1989,6 +1992,7 @@ mod tests {
                 ping(),
                 None,
                 Instant::now() + Duration::from_secs(1),
+                &std::sync::atomic::AtomicU64::new(0),
             )
             .await;
         assert!(

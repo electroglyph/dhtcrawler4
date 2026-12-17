@@ -125,6 +125,7 @@ pub(crate) struct ScrapeOutcome {
     pub(crate) unaware: usize,
     /// At least one local query was throttled during traversal.
     pub(crate) throttled: bool,
+    pub(crate) sends: u64,
     pub(crate) empty_prefixes: Vec<std::net::IpAddr>,
 }
 
@@ -158,6 +159,7 @@ struct Lookup {
     unaware: usize,
     /// At least one local query was throttled during traversal.
     throttled: bool,
+    sends: u64,
     empty_prefixes: Vec<std::net::IpAddr>,
     /// Aware scrape responses whose own `BFsd` estimates nonzero (one live
     /// proof each, §4b win 2). Only these may end the traversal early; a
@@ -191,6 +193,7 @@ impl Lookup {
             aware: 0,
             unaware: 0,
             throttled: false,
+            sends: 0,
             empty_prefixes: Vec::new(),
             live_proofs: 0,
         }
@@ -476,6 +479,7 @@ impl Lookup {
             aware: self.aware,
             unaware: self.unaware,
             throttled: self.throttled,
+            sends: self.sends,
             empty_prefixes: self.empty_prefixes,
         }
     }
@@ -499,6 +503,7 @@ async fn ask(
     kind: Kind,
     target: NodeId,
     deadline: Instant,
+    sends: &std::sync::atomic::AtomicU64,
 ) -> (SocketAddr, Result<Response, QueryError>) {
     // The budget dispatch is load-bearing (see `Kind::budget`): scrape and
     // fetch share the `scrape=1` wire shape but must never share a bucket.
@@ -512,7 +517,7 @@ async fn ask(
         }
         Budget::Fetch => {
             inner
-                .query_fetch(sock, node.addr, method, Some(node.id), deadline)
+                .query_fetch(sock, node.addr, method, Some(node.id), deadline, sends)
                 .await
         }
     };
@@ -551,6 +556,7 @@ async fn run(
         lookup.add(node);
     }
 
+    let sends = std::sync::atomic::AtomicU64::new(0);
     let mut in_flight = FuturesUnordered::new();
     let mut rounds = 0usize;
     let mut final_sweep = false;
@@ -597,7 +603,7 @@ async fn run(
         // linear scan beats hashing a fresh set every round.
         let mut waiting = batch.len();
         for node in &batch {
-            in_flight.push(ask(inner, sock, *node, kind, target, deadline));
+            in_flight.push(ask(inner, sock, *node, kind, target, deadline, &sends));
         }
         let slow_at = after(Instant::now(), tuning.query_slow_after).min(deadline);
         let mut answered = 0usize;
@@ -626,6 +632,7 @@ async fn run(
             final_sweep = true;
         }
     }
+    lookup.sends = sends.load(std::sync::atomic::Ordering::Relaxed);
     lookup
 }
 
@@ -1102,6 +1109,7 @@ mod tests {
             aware: 0,
             unaware: 3,
             throttled: false,
+            sends: 0,
             empty_prefixes: Vec::new(),
         };
         assert_eq!(crate::bloom::estimate_or(&empty.seed_filters), None);

@@ -216,6 +216,7 @@ async fn capacity_replay() {
             stats.timeouts,
             cpu.checked_div(useful as u64)
         );
+        assert_eq!(results.iter().map(|r| r.sends).sum::<u64>(), sends as u64);
         assert_eq!(stats.queries_sent.get_peers, sends as u64);
         assert_eq!(stats.responses_received, sends as u64);
         assert_eq!(stats.timeouts, 0);

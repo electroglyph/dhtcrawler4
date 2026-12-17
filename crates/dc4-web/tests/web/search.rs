@@ -411,6 +411,7 @@ async fn repeated_searches_hit_the_cache() {
     let _serial = serial().await;
     let app = app(vec![torrent(1, "zzforbiddenzz movie", &[("a", 1)])]);
     let searches = metrics().histogram_count("dc4_search_seconds");
+    let repeats = metrics().counter("dc4_search_recent_total{repeat=yes}");
     let hits = metrics().counter("dc4_search_cache_hits_total");
     let misses = metrics().counter("dc4_search_cache_misses_total{reason=absent}");
 
@@ -437,6 +438,10 @@ async fn repeated_searches_hit_the_cache() {
     assert_eq!(
         metrics().counter("dc4_search_cache_misses_total{reason=absent}"),
         misses + 1
+    );
+    assert_eq!(
+        metrics().counter("dc4_search_recent_total{repeat=yes}"),
+        repeats + 2
     );
     // Hydration still runs on every request, cached or not.
     assert_eq!(app.backend.get_many_calls(), 3);

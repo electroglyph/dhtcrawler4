@@ -3220,3 +3220,27 @@ async fn feed_charge_backfill_commits_batches_and_resumes(pool: PgPool) {
     .unwrap();
     assert_eq!(correct, 1_030);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn reversed_estimates_and_failure_batch_preserve_both_updates(pool: PgPool) {
+    let store = Store::from_pool(pool.clone());
+    let keys: Vec<_> = (1..=128).map(key).collect();
+    let observations: Vec<_> = keys.iter().map(|&k| obs(k, 1)).collect();
+    store.observe(&observations, NO_LIMIT).await.unwrap();
+    let claims = store.claim(128, Duration::from_secs(120)).await.unwrap();
+    assert_eq!(claims.len(), keys.len());
+    let worker = store.with_claims(&claims);
+    let reversed: Vec<_> = keys.iter().rev().map(|&k| (k, 7)).collect();
+    let (estimates, failures) = tokio::join!(
+        store.note_fetch_estimates(&reversed),
+        worker.fail_batch(&keys)
+    );
+    estimates.unwrap();
+    failures.unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pending WHERE attempts = 1 AND seeders_est = 7")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 128);
+}

@@ -543,6 +543,7 @@ mod tests {
             aware,
             unaware: 0,
             throttled: false,
+            sends: 0,
             families_attempted,
             empty_prefixes: Vec::new(),
         }
@@ -561,6 +562,7 @@ mod tests {
             aware: 1,
             unaware: 0,
             throttled: false,
+            sends: 0,
             families_attempted: 2,
             empty_prefixes: Vec::new(),
         }

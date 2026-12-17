@@ -223,6 +223,8 @@ pub struct ScrapeReport {
     pub unaware: usize,
     /// At least one local query was throttled during traversal.
     pub throttled: bool,
+    /// Successful UDP sends across all fetch passes, including fallback.
+    pub sends: u64,
     /// Address families actually scraped (one pass per bound socket).
     /// A dead verdict is only valid when every available family was
     /// attempted (both on dual-stack; v4 alone when the node has no v6).
@@ -268,6 +270,7 @@ impl ScrapeReport {
         self.aware = self.aware.saturating_add(outcome.aware);
         self.unaware = self.unaware.saturating_add(outcome.unaware);
         self.throttled |= outcome.throttled;
+        self.sends = self.sends.saturating_add(outcome.sends);
     }
 }
 
@@ -612,6 +615,7 @@ mod scrape_tests {
             aware,
             unaware: 1,
             throttled: false,
+            sends: 0,
             empty_prefixes: Vec::new(),
         }
     }
