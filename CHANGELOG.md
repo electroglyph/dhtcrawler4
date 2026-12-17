@@ -2,6 +2,15 @@
 
 Forked from upstream at `3350799` (2026-09-17, merge of Rust rewrite).
 
+## 0.11.0
+
+- Fetch lookups can use one ready alternate beyond the nearest eight nodes when those nodes are busy. A locally blocked lookup with no sends gets one staggered recheck within its deadline. Packet and address limits still apply.
+- Adjust concurrent DHT lookups between 1,024 and 4,096 using the share blocked before sending. Tracker and peer work can proceed independently. The host monitor records the current limit.
+- Keep up to three million discovery fingerprints per generation for up to 45 minutes per generation. Retain peer hints for up to 200,000 keys with the existing ten-minute expiry.
+- Skip unchanged seeder estimates. Migration 20 sets torrent fillfactor to 90 for future page fills. Migration 21 lowers the catalog autovacuum scale factor to 0.05. Neither rewrites existing rows.
+- Compose allocates 1 GiB of PostgreSQL shared buffers. Recreate the database container with the existing data volume to apply this setting. Run migrations before starting the updated crawler.
+- Includes migration 19 for tombstone cleanup, consistent pending lock ordering, immediate use of positive tracker estimates and expanded operational counters. See the README for online index creation on older catalogs.
+
 ## 0.10.1
 
 - Resolve workspace Clippy warnings under the pinned Rust toolchain. Use checked packet reads, share tracker header parsing and consolidate decimal encoding.
