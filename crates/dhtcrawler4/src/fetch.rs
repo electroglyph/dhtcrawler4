@@ -750,11 +750,44 @@ enum Obtained {
     Failed,
 }
 
+// Limit concurrent DHT work independently of tracker and peer connections.
+// Adjust at most once per second after a full window of completed lookups.
+struct DispatchWindow {
+    capacity: usize,
+    since: Instant,
+    completed: usize,
+    blocked: usize,
+    limit: usize,
+}
+
+impl DispatchWindow {
+    fn record(&mut self, blocked: bool, now: Instant) {
+        self.completed = self.completed.saturating_add(1);
+        self.blocked = self.blocked.saturating_add(usize::from(blocked));
+        if self.completed < 256
+            || now.saturating_duration_since(self.since) < Duration::from_secs(1)
+        {
+            return;
+        }
+        if self.blocked.saturating_mul(2) > self.completed {
+            self.limit = self.limit.saturating_sub(128).max(1024);
+        } else if self.blocked.saturating_mul(4) < self.completed {
+            self.limit = self.limit.saturating_add(64).min(4096);
+        }
+        metrics::gauge!("dc4_lookup_concurrency_limit").set(self.limit as f64);
+        self.completed = 0;
+        self.blocked = 0;
+        self.since = now;
+    }
+}
+
 /// Everything the fetch workers share.
 #[derive(Clone)]
 pub struct Fetcher<S, P> {
     store: S,
     failures: Option<failures::Writer>,
+    dispatch: Arc<Mutex<DispatchWindow>>,
+    lookup_slots: Arc<Semaphore>,
     peers: P,
     filter: PeerFilter,
     hints: SharedHints,
@@ -820,6 +853,14 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         Self {
             store,
             failures: None,
+            dispatch: Arc::new(Mutex::new(DispatchWindow {
+                capacity: 4096,
+                since: Instant::now(),
+                completed: 0,
+                blocked: 0,
+                limit: 4096,
+            })),
+            lookup_slots: Arc::new(Semaphore::new(4096)),
             peers,
             filter,
             hints,
@@ -924,6 +965,30 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         );
     }
 
+    async fn lookup_with_capacity(&self, key: DhtKey) -> dc4_dht::ScrapeReport {
+        // A cancelled waiter releases its place. Never hold a mutex over I/O.
+        let Ok(slot) = self.lookup_slots.acquire().await else {
+            return Default::default();
+        };
+        let report = self
+            .peers
+            .scrape_peers(key, self.tuning.get_peers_timeout)
+            .await;
+        let mut window = lock(&self.dispatch);
+        window.record(report.throttled && report.sends == 0, Instant::now());
+        let target = window.limit;
+        // Retire permits as they return, even when every slot is busy.
+        if window.capacity > target {
+            slot.forget();
+            window.capacity = window.capacity.saturating_sub(1);
+        } else if window.capacity < target {
+            self.lookup_slots
+                .add_permits(target.saturating_sub(window.capacity));
+            window.capacity = target;
+        }
+        report
+    }
+
     /// Fetches, checks and stores one claimed key.
     pub async fn process(&self, item: &PendingItem) -> FetchOutcome {
         let worker = Self {
@@ -962,9 +1027,8 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
         // first drains; `scrape_peers` takes `&self`, so
         // every call is a fresh future. The caller's key deadline bounds the
         // pair — no new timeout knob.
-        let mut lookup: Option<Pin<Box<dyn Future<Output = dc4_dht::ScrapeReport> + Send>>> = Some(
-            Box::pin(self.peers.scrape_peers(key, self.tuning.get_peers_timeout)),
-        );
+        let mut lookup: Option<Pin<Box<dyn Future<Output = dc4_dht::ScrapeReport> + Send>>> =
+            Some(Box::pin(self.lookup_with_capacity(key)));
         let mut lookups_done: u8 = 0;
         let mut attempts = 0usize;
         let mut running = FuturesUnordered::new();
@@ -1037,9 +1101,7 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
                 && queue.is_empty()
                 && attempts < max_attempts
             {
-                lookup = Some(Box::pin(
-                    self.peers.scrape_peers(key, self.tuning.get_peers_timeout),
-                ));
+                lookup = Some(Box::pin(self.lookup_with_capacity(key)));
             }
             if running.is_empty()
                 && (lookup.is_none() || attempts >= max_attempts)
@@ -2008,6 +2070,26 @@ mod tests {
             info.to_vec(),
         ));
         addr
+    }
+
+    #[test]
+    fn dispatch_pressure_is_bounded_and_recovers() {
+        let mut w = DispatchWindow {
+            capacity: 4096,
+            since: Instant::now(),
+            completed: 0,
+            blocked: 0,
+            limit: 4096,
+        };
+        for blocked in [true, false] {
+            for _ in 0..60 {
+                let now = after(w.since, Duration::from_secs(1));
+                for _ in 0..256 {
+                    w.record(blocked, now);
+                }
+            }
+            assert_eq!(w.limit, if blocked { 1024 } else { 4096 });
+        }
     }
 
     fn item(key: DhtKey) -> PendingItem {
