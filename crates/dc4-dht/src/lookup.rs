@@ -337,6 +337,28 @@ impl Lookup {
                 _ => blocked = true,
             }
         }
+        // Only borrow one immediately eligible alternate when the nearest
+        // window cannot dispatch. Keep the final sweep strictly K-nearest.
+        if ready.is_empty()
+            && !in_flight
+            && n != K
+            && (blocked || earliest.is_some())
+            && let Some(c) = self
+                .cands
+                .iter_mut()
+                .filter(|c| c.state != CandState::Failed)
+                .skip(K)
+                .take(K)
+                .find(|c| {
+                    c.state == CandState::Fresh
+                        && shared
+                            .fetch_delay(&c.node.addr, now)
+                            .is_some_and(|d| d.is_zero())
+                })
+        {
+            c.state = CandState::InFlight;
+            ready.push(c.node);
+        }
         drop(shared);
         if ready.is_empty() && !in_flight {
             if let Some((_, i)) = earliest {
@@ -551,7 +573,13 @@ async fn run(
     let now = Instant::now();
     let mut lookup = Lookup::new(target, kind, sock.family, inner.policy, inner.own());
     lookup.own_ids = inner.own_ids();
-    let known = lock(&sock.state).table.closest(&target, K, now, false);
+    // Keep a second window for locally congested opening rounds.
+    let width = if kind == Kind::FetchPeers {
+        K.saturating_mul(2)
+    } else {
+        K
+    };
+    let known = lock(&sock.state).table.closest(&target, width, now, false);
     for node in known.into_iter().chain(seeds) {
         lookup.add(node);
     }
