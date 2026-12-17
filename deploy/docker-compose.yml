@@ -42,7 +42,7 @@ services:
     # Fewer, bigger checkpoints for the write-hot queue: less
     # full-page-write amplification at ~758 updates/s. Costs longer crash
     # recovery and up to ~4 GB of WAL on disk.
-    command: ["postgres", "-c", "max_connections=200",
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=1GB",
               "-c", "checkpoint_timeout=900", "-c", "max_wal_size=4GB"]
     restart: unless-stopped
     shm_size: 256m
