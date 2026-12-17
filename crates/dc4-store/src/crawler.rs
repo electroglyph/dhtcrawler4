@@ -1324,7 +1324,7 @@ impl Store {
     pub async fn note_fetch_estimate(&self, key: &DhtKey, seeders_est: u32) -> Result<()> {
         let est = i32::try_from(seeders_est)
             .map_err(|_| StoreError::Invalid(format!("seeders_est {seeders_est} exceeds i32")))?;
-        sqlx::query("UPDATE pending SET seeders_est = $2 WHERE dht_key = $1")
+        sqlx::query("UPDATE pending SET seeders_est = $2 WHERE dht_key = $1 AND seeders_est IS DISTINCT FROM $2")
             .bind(key.as_bytes().as_slice())
             .bind(est)
             .execute(&self.pool)
