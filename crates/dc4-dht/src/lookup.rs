@@ -588,6 +588,7 @@ async fn run(
     let mut in_flight = FuturesUnordered::new();
     let mut rounds = 0usize;
     let mut final_sweep = false;
+    let mut rechecked = false;
     // Live-only early exit (§4b win 2): a quorum of agreeing nonzero
     // responses proves the swarm live, so the traversal may stop and the
     // caller stores the partial-union lower bound. Zeros never stop early:
@@ -609,6 +610,23 @@ async fn run(
             lookup.pick(width)
         };
         if batch.is_empty() {
+            // A locally refused opening never tested a remote peer.
+            // Recheck once with key jitter inside the original deadline.
+            if kind == Kind::FetchPeers
+                && !rechecked
+                && lookup.throttled
+                && in_flight.is_empty()
+                && sends.load(std::sync::atomic::Ordering::Relaxed) == 0
+            {
+                rechecked = true;
+                let delay = std::time::Duration::from_millis(50 + u64::from(target.0[19]));
+                if after(Instant::now(), delay) < deadline {
+                    tokio::select! {
+                        () = inner.cancel.cancelled() => break,
+                        () = tokio::time::sleep(delay) => continue,
+                    }
+                }
+            }
             // Nothing left to ask; late replies may still add candidates.
             let next = tokio::select! {
                 next = in_flight.next() => next,
