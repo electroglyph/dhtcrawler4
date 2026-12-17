@@ -59,7 +59,7 @@ pub const SOURCE_PREFIX_V4: u32 = 24;
 /// IPv6 source network size (bits).
 pub const SOURCE_PREFIX_V6: u32 = 48;
 /// Keys the hint map remembers.
-pub const HINT_KEYS: usize = 100_000;
+pub const HINT_KEYS: usize = 200_000;
 /// Peers remembered per key in the hint map.
 pub const HINT_PEERS_PER_KEY: usize = 8;
 /// Cover the five-minute first retry plus queue and dial delays.
