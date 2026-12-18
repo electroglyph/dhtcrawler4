@@ -106,6 +106,19 @@ UPDATE pending p
           FOR UPDATE SKIP LOCKED)
 RETURNING p.claim_token, p.dht_key, p.attempts, p.seen_count, p.seeders_est";
 
+const CLAIM_RETRIES_SQL: &str = "\
+UPDATE pending p
+   SET claim_token = pg_current_xact_id()::text::bigint, lease_until = now() + make_interval(secs => $2)
+ WHERE p.dht_key IN (
+       SELECT q.dht_key FROM pending q
+        WHERE NOT q.gave_up AND q.attempts > 0
+          AND q.next_attempt_at <= now()
+          AND (q.lease_until IS NULL OR q.lease_until < now())
+        ORDER BY q.next_attempt_at
+        LIMIT $1
+          FOR UPDATE SKIP LOCKED)
+RETURNING p.claim_token, p.dht_key, p.attempts, p.seen_count, p.seeders_est";
+
 /// Live-first half of the step-2 claim: identical to [`CLAIM_SQL`] plus
 /// `seeders_est > 0` (`Some(0)` is measured dead, NULL is unscraped —
 /// neither is live). Shares the `pending_claim` index as an `Index Cond`
@@ -441,7 +454,7 @@ impl Store {
     /// Leases up to `n` due queue items for `lease`. Items whose lease expires
     /// (a crashed worker) become claimable again.
     pub async fn claim(&self, n: i64, lease: Duration) -> Result<Vec<PendingItem>> {
-        self.claim_with(false, n, lease).await
+        self.claim_with(CLAIM_SQL, n, lease).await
     }
 
     /// Leases up to `n` due queue items with `seeders_est > 0` for `lease`:
@@ -449,19 +462,23 @@ impl Store {
     /// [`Store::claim`]; keys it leases are excluded from a follow-up
     /// [`Store::claim`] by their fresh lease, so the pair never double-leases.
     pub async fn claim_live(&self, n: i64, lease: Duration) -> Result<Vec<PendingItem>> {
-        self.claim_with(true, n, lease).await
+        self.claim_with(CLAIM_LIVE_SQL, n, lease).await
+    }
+
+    /// Lease due retries in order of their scheduled retry time.
+    pub async fn claim_retries(&self, n: i64, lease: Duration) -> Result<Vec<PendingItem>> {
+        self.claim_with(CLAIM_RETRIES_SQL, n, lease).await
     }
 
     async fn claim_with(
         &self,
-        live_only: bool,
+        sql: &'static str,
         n: i64,
         lease: Duration,
     ) -> Result<Vec<PendingItem>> {
         if n <= 0 {
             return Ok(Vec::new());
         }
-        let sql = if live_only { CLAIM_LIVE_SQL } else { CLAIM_SQL };
         let rows = sqlx::query(sql)
             .bind(n.min(MAX_CLAIM))
             .bind(secs(lease))

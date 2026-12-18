@@ -199,21 +199,23 @@ fn claim_chan_depth(tx: &mpsc::Sender<ClaimBatch>) -> usize {
     tx.max_capacity().saturating_sub(tx.capacity())
 }
 
-/// One bulk scan for the single claimer: leases up to
-/// `n` live keys (`seeders_est > 0`) first, then tops up with the
-/// unfiltered claim so workers never idle. The live leases exclude those
-/// keys from the top-up, so the pair never double-leases; when the live
-/// pool is dry the top-up is the whole bulk (today's behavior exactly).
-/// A failed top-up does not waste the live leases already held: they are
-/// fed to the workers with a warning, and only an empty live pool still
-/// errors the scan (the claimer backs off).
-/// Counts both halves into [`METRIC_CLAIMED`] by liveness.
+/// Reserve a quarter of each bulk for oldest due retries, then prefer live
+/// keys and fill any spare slots from the general queue. Keep partial leases
+/// if a later query fails.
 pub async fn claim_bulk<S: CrawlStore>(
     store: &S,
     n: i64,
     lease: Duration,
 ) -> Result<Vec<PendingItem>, StoreError> {
-    let mut items = store.claim_live(n, lease).await?;
+    let mut items = store.claim_retries(n / 4, lease).await?;
+    match store
+        .claim_live(n.saturating_sub(items.len() as i64), lease)
+        .await
+    {
+        Ok(live) => items.extend(live),
+        Err(e) if items.is_empty() => return Err(e),
+        Err(e) => tracing::warn!(error = %e, "live claim failed after claiming retries"),
+    }
     if (items.len() as i64) < n {
         let rest = n.saturating_sub(items.len() as i64);
         match store.claim(rest, lease).await {
@@ -222,14 +224,14 @@ pub async fn claim_bulk<S: CrawlStore>(
             Err(e) => {
                 tracing::warn!(
                     error = %e,
-                    live = items.len(),
-                    "claim top-up failed; feeding live leases"
+                    leased = items.len(),
+                    "claim top-up failed; feeding existing leases"
                 );
             }
         }
     }
     // Liveness is read off the items, so a concurrent piggyback write
-    // between the two phases still counts exactly.
+    // between claim phases still counts exactly.
     count_claimed(&items);
     Ok(items)
 }
@@ -750,43 +752,13 @@ enum Obtained {
     Failed,
 }
 
-// Limit concurrent DHT work independently of tracker and peer connections.
-// Adjust at most once per second after a full window of completed lookups.
-struct DispatchWindow {
-    capacity: usize,
-    since: Instant,
-    completed: usize,
-    blocked: usize,
-    limit: usize,
-}
-
-impl DispatchWindow {
-    fn record(&mut self, blocked: bool, now: Instant) {
-        self.completed = self.completed.saturating_add(1);
-        self.blocked = self.blocked.saturating_add(usize::from(blocked));
-        if self.completed < 256
-            || now.saturating_duration_since(self.since) < Duration::from_secs(1)
-        {
-            return;
-        }
-        if self.blocked.saturating_mul(2) > self.completed {
-            self.limit = self.limit.saturating_sub(128).max(1024);
-        } else if self.blocked.saturating_mul(4) < self.completed {
-            self.limit = self.limit.saturating_add(64).min(4096);
-        }
-        metrics::gauge!("dc4_lookup_concurrency_limit").set(self.limit as f64);
-        self.completed = 0;
-        self.blocked = 0;
-        self.since = now;
-    }
-}
+const LOOKUP_LIMIT: usize = 4096;
 
 /// Everything the fetch workers share.
 #[derive(Clone)]
 pub struct Fetcher<S, P> {
     store: S,
     failures: Option<failures::Writer>,
-    dispatch: Arc<Mutex<DispatchWindow>>,
     lookup_slots: Arc<Semaphore>,
     peers: P,
     filter: PeerFilter,
@@ -850,17 +822,11 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
             by_endpoint: tuning.destinations.by_endpoint || filter.by_endpoint,
             ..tuning.destinations
         };
+        metrics::gauge!("dc4_lookup_concurrency_limit").set(LOOKUP_LIMIT as f64);
         Self {
             store,
             failures: None,
-            dispatch: Arc::new(Mutex::new(DispatchWindow {
-                capacity: 4096,
-                since: Instant::now(),
-                completed: 0,
-                blocked: 0,
-                limit: 4096,
-            })),
-            lookup_slots: Arc::new(Semaphore::new(4096)),
+            lookup_slots: Arc::new(Semaphore::new(LOOKUP_LIMIT)),
             peers,
             filter,
             hints,
@@ -967,26 +933,12 @@ impl<S: CrawlStore, P: PeerSource> Fetcher<S, P> {
 
     async fn lookup_with_capacity(&self, key: DhtKey) -> dc4_dht::ScrapeReport {
         // A cancelled waiter releases its place. Never hold a mutex over I/O.
-        let Ok(slot) = self.lookup_slots.acquire().await else {
+        let Ok(_slot) = self.lookup_slots.acquire().await else {
             return Default::default();
         };
-        let report = self
-            .peers
+        self.peers
             .scrape_peers(key, self.tuning.get_peers_timeout)
-            .await;
-        let mut window = lock(&self.dispatch);
-        window.record(report.throttled && report.sends == 0, Instant::now());
-        let target = window.limit;
-        // Retire permits as they return, even when every slot is busy.
-        if window.capacity > target {
-            slot.forget();
-            window.capacity = window.capacity.saturating_sub(1);
-        } else if window.capacity < target {
-            self.lookup_slots
-                .add_permits(target.saturating_sub(window.capacity));
-            window.capacity = target;
-        }
-        report
+            .await
     }
 
     /// Fetches, checks and stores one claimed key.
@@ -2072,26 +2024,6 @@ mod tests {
         addr
     }
 
-    #[test]
-    fn dispatch_pressure_is_bounded_and_recovers() {
-        let mut w = DispatchWindow {
-            capacity: 4096,
-            since: Instant::now(),
-            completed: 0,
-            blocked: 0,
-            limit: 4096,
-        };
-        for blocked in [true, false] {
-            for _ in 0..60 {
-                let now = after(w.since, Duration::from_secs(1));
-                for _ in 0..256 {
-                    w.record(blocked, now);
-                }
-            }
-            assert_eq!(w.limit, if blocked { 1024 } else { 4096 });
-        }
-    }
-
     fn item(key: DhtKey) -> PendingItem {
         PendingItem {
             claim_token: 0,
@@ -2219,6 +2151,7 @@ mod tests {
     /// is unimplemented (these tests never touch it).
     #[derive(Clone)]
     struct ScriptedClaims {
+        retries: Vec<PendingItem>,
         live: Vec<PendingItem>,
         topup: Vec<PendingItem>,
         fail_topup: bool,
@@ -2226,6 +2159,13 @@ mod tests {
     }
 
     impl CrawlStore for ScriptedClaims {
+        async fn claim_retries(
+            &self,
+            n: i64,
+            _lease: Duration,
+        ) -> dc4_store::Result<Vec<PendingItem>> {
+            Ok(self.retries.iter().take(n as usize).cloned().collect())
+        }
         async fn observe(
             &self,
             _batch: &[dc4_store::Observation],
@@ -2332,9 +2272,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn retries_reserve_a_quarter_and_leave_room_for_live_keys() {
+        let store = ScriptedClaims {
+            retries: (1..=4)
+                .map(|id| PendingItem {
+                    attempts: 1,
+                    ..item(DhtKey([id; 20]))
+                })
+                .collect(),
+            live: vec![],
+            topup: vec![],
+            fail_topup: false,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let bulk = claim_bulk(&store, 8, Duration::from_secs(120))
+            .await
+            .unwrap();
+        assert_eq!(bulk.len(), 2);
+        assert_eq!(
+            *store.calls.lock().unwrap(),
+            vec![("claim_live", 6), ("claim", 6)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn claim_bulk_top_up_is_sized_to_fill_n() {
         let live_key = DhtKey([61; 20]);
         let store = ScriptedClaims {
+            retries: vec![],
             live: vec![PendingItem {
                 claim_token: 0,
                 dht_key: live_key,
@@ -2362,6 +2327,7 @@ mod tests {
     async fn claim_bulk_top_up_failure_feeds_live_leases() {
         let live_key = DhtKey([64; 20]);
         let store = ScriptedClaims {
+            retries: vec![],
             live: vec![PendingItem {
                 claim_token: 0,
                 dht_key: live_key,
@@ -2390,6 +2356,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn claim_bulk_empty_live_top_up_failure_still_errors() {
         let store = ScriptedClaims {
+            retries: vec![],
             live: Vec::new(),
             topup: Vec::new(),
             fail_topup: true,

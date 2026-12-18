@@ -3244,3 +3244,20 @@ async fn reversed_estimates_and_failure_batch_preserve_both_updates(pool: PgPool
             .unwrap();
     assert_eq!(count, 128);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn retries_take_oldest_due_and_skip_leased_fresh_and_future(pool: PgPool) {
+    let s = Store::from_pool(pool.clone());
+    for (id, attempts, age) in [(1, 0, 90), (2, 1, 60), (3, 1, 30), (4, 1, -60)] {
+        sqlx::query("INSERT INTO pending(dht_key, attempts, next_attempt_at) VALUES ($1,$2,now()-$3::int*interval '1 minute')")
+            .bind(key(id).0.as_slice()).bind(attempts).bind(age).execute(&pool).await.unwrap();
+    }
+    let lease = Duration::from_secs(120);
+    for id in [2, 3] {
+        let batch = s.claim_retries(1, lease).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].dht_key, key(id));
+    }
+    assert!(s.claim_retries(4, lease).await.unwrap().is_empty());
+    assert_eq!(s.claim(1, lease).await.unwrap()[0].dht_key, key(1));
+}

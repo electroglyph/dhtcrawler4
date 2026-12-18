@@ -2,6 +2,12 @@
 
 Forked from upstream at `3350799` (2026-09-17, merge of Rust rewrite).
 
+## 0.11.1
+
+- Restore a fixed ceiling of 4,096 concurrent DHT lookups. Keep packet budgets, per-address limits and the concurrency gauge.
+- After announced peers, reserve one quarter of each bulk claim for the oldest due retries. Live and general claims fill unused slots.
+- Run migration 22 before starting the crawler. On a populated queue, prebuild the index with `CREATE INDEX CONCURRENTLY IF NOT EXISTS pending_retry_due ON pending (next_attempt_at) WHERE NOT gave_up AND attempts > 0;` outside a transaction.
+
 ## 0.11.0
 
 - Fetch lookups can use one ready alternate beyond the nearest eight nodes when those nodes are busy. A locally blocked lookup with no sends gets one staggered recheck within its deadline. Packet and address limits still apply.

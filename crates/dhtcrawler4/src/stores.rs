@@ -48,6 +48,14 @@ pub trait CrawlStore: Clone + Send + Sync + 'static {
         n: i64,
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<PendingItem>>> + Send;
+    /// Optional oldest-first reservation for due retries.
+    fn claim_retries(
+        &self,
+        _n: i64,
+        _lease: Duration,
+    ) -> impl Future<Output = Result<Vec<PendingItem>>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
     /// See [`Store::claim_live`].
     fn claim_live(
         &self,
@@ -258,6 +266,10 @@ impl CrawlStore for Store {
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<PendingItem>>> + Send {
         Store::claim_live(self, n, lease)
+    }
+
+    async fn claim_retries(&self, n: i64, lease: Duration) -> Result<Vec<PendingItem>> {
+        Store::claim_retries(self, n, lease).await
     }
 
     async fn claim_announced(&self, keys: &[DhtKey], lease: Duration) -> Result<Vec<PendingItem>> {
